@@ -774,6 +774,30 @@ def _broadcast_update(text, cfg_path, data_dir):
         updater.flog("广播异常（不影响更新）：%s" % e)
 
 
+def check_notify_inbox():
+    """手机侧看门狗：读 BOT_DATA_DIR/notify_inbox.json，有消息则复用 _broadcast_update 推到授权群并删除标记。参数：无；返回是否处理了一条。副作用：读/删标记文件、触发群广播；仅在标记存在时动作，整段 try/except 包裹，绝不影响现有同步逻辑。前置：标记由 PC 端 sync_push.py 经 SSH 写入 BOT_DATA_DIR。"""
+    inbox = BOT_DATA_DIR / "notify_inbox.json"
+    if not inbox.exists():
+        return False
+    try:
+        payload = json.loads(inbox.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        try:
+            inbox.unlink()
+        except OSError:
+            pass
+        return False
+    msg = (payload.get("message") or "").strip()
+    try:
+        inbox.unlink()
+    except OSError:
+        pass
+    if not msg:
+        return False
+    _broadcast_update(msg, BOT_CONFIG, BOT_DATA_DIR)
+    return True
+
+
 def do_update(cfg, store, bot, sig, svc=None, pull=True, code_updated=False,
               data_sha=None):
     """执行一个服务的一轮更新；无论成败都在 finally 里把该服务拉起来。
@@ -1025,6 +1049,7 @@ def main():
         while True:
             time.sleep(poll)
             tick += 1
+            check_notify_inbox()  # PC 经 SSH 写入的通知标记：读出即播到授权群
             now = time.time()
             for name, b in bots.items():
                 if b.alive():
