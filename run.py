@@ -19,6 +19,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -100,6 +101,9 @@ FAILED_MAX_ROUNDS = 3               # 一个窗口内最多 3 轮，守住规范
 FAILED_LONG_PAUSE_SECONDS = 3600    # 3 轮全失败后的长退避，不无限静默轰炸
 CRASH_WINDOW_SECONDS = 3600         # 崩溃重启预算的时间窗口
 CODE_CHECK_EVERY = 1                # 公共库版本检查每轮都做：push 后一个轮询周期即发现
+# 通知看门狗独立轮询间隔：主循环每轮要做公共库/私有库网络 git 检查，周期可能长达数分钟，
+# 通知不能挂在那条链上，所以单独起线程按固定间隔看标记。
+NOTIFY_POLL_SECONDS = 10
 SELF_FILES = (HERE / "run.py", HERE / "updater.py", HERE / "services.json")
 
 
@@ -799,6 +803,21 @@ def check_notify_inbox():
     return True
 
 
+def start_notify_watcher():
+    """动作：起通知看门狗线程，独立轮询 notify_inbox.json 并播报。参数：无；返回已启动的 daemon 线程对象。副作用：起后台线程、每 NOTIFY_POLL_SECONDS 秒调 check_notify_inbox，随主进程退出自动结束。前置：只在 main 里调一次——多起线程会让同一标记被广播两次。"""
+    def _watch_loop():
+        while True:
+            try:
+                check_notify_inbox()
+            except Exception as exc:      # 看门狗自身不能因单轮异常停掉
+                updater.elog("通知看门狗本轮失败，继续下一轮", str(exc))
+            time.sleep(NOTIFY_POLL_SECONDS)
+
+    watcher = threading.Thread(target=_watch_loop, name="notify-watcher", daemon=True)
+    watcher.start()
+    return watcher
+
+
 def do_update(cfg, store, bot, sig, svc=None, pull=True, code_updated=False,
               data_sha=None):
     """执行一个服务的一轮更新；无论成败都在 finally 里把该服务拉起来。
@@ -1039,6 +1058,8 @@ def main():
     bots = {s.name: BotProcess(s) for s in services}
     for b in bots.values():
         b.start()
+    # 看门狗走独立线程：主循环可能被网络 git 检查占住数分钟，通知不能等它
+    start_notify_watcher()
     self_fp = self_fingerprint()
     crashes = {s.name: 0 for s in services}
     crash_since = {s.name: time.time() for s in services}
@@ -1050,7 +1071,6 @@ def main():
         while True:
             time.sleep(poll)
             tick += 1
-            check_notify_inbox()  # PC 经 SSH 写入的通知标记：读出即播到授权群
             now = time.time()
             for name, b in bots.items():
                 if b.alive():
