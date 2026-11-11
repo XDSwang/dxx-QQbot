@@ -1102,7 +1102,7 @@ class TestFailover(_Base):
         self.assertEqual(bundle["config"], "K = 1")
         self.assertEqual(primary.reads, 3, "主库必须试满 3 轮才允许切换")
         self.assertEqual(backup.reads, 2)
-        self.assertEqual(fs.label(), "备用库(Gitee)")
+        self.assertEqual(fs.label(), "备用源")
 
     def test_fetch_all_fail_reports_data_anomaly(self):
         class Dead(object):

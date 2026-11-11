@@ -243,6 +243,24 @@ def elog(msg, extra=""):
 _PACE_LOCK = threading.Lock()
 
 
+def repo_label(url, index):
+    """给 GIT 源起名：主源 / 备用源 + 实际托管方，避免把码云写成「GitHub」。
+
+    参数：
+      url：源地址（可为空）
+      index：0 = 主源，其余视为备用源
+    返回：如「主库(码云)」「备用库(GitHub)」；认不出托管方时用 host 原文。
+    """
+    host = normalize_host(url)
+    if "gitee" in host:
+        name = "码云"
+    elif "github" in host:
+        name = "GitHub"
+    else:
+        name = host or "未命名"
+    return ("主库(%s)" if index == 0 else "备用库(%s)") % name
+
+
 def normalize_host(value):
     """把任意 GIT 地址 / 裸域名归一到同一个节流 key；本地路径返回空串。
 
@@ -838,7 +856,7 @@ class FailoverStore(object):
         return self.stores[self.index]
 
     def label(self):
-        return "主库" if self.index == 0 else "备用库(Gitee)"
+        return "主源" if self.index == 0 else "备用源"
 
     def has_next(self):
         return self.index + 1 < len(self.stores)
@@ -1073,18 +1091,19 @@ class GitSignalStore(object):
         self.last = None
 
     def sources(self):
-        pairs = [("主库(GitHub)", self.cfg.get("UPDATER_DATA_REPO")),
-                 ("备用库(Gitee)", self.cfg.get("UPDATER_DATA_REPO_BACKUP"))]
+        pairs = [(0, self.cfg.get("UPDATER_DATA_REPO")),
+                 (1, self.cfg.get("UPDATER_DATA_REPO_BACKUP"))]
         out = []
-        for label, url in pairs:
+        for index, url in pairs:
             url = (url or "").strip()
             if url:
-                out.append((label, url))
+                out.append((repo_label(url, index), url))
         if not out:
             # 老配置只填了 owner/repo：拼成 GitHub 地址，仍能做一次拷贝
             repo = (self.cfg.get("UPDATER_GITHUB_REPO") or "").strip()
             if repo and "你的账号" not in repo:
-                out.append(("主库(GitHub)", "https://github.com/%s.git" % repo))
+                url = "https://github.com/%s.git" % repo
+                out.append((repo_label(url, 0), url))
         return out
 
     def _ensure_repo(self):
@@ -1206,10 +1225,10 @@ class CodeSignalStore(GitSignalStore):
         self.branch = (cfg.get("UPDATER_CODE_BRANCH") or "main").strip()
 
     def sources(self):
-        pairs = [("主库(GitHub)", self.cfg.get("UPDATER_CODE_REPO")),
-                 ("备用库(Gitee)", self.cfg.get("UPDATER_CODE_REPO_BACKUP"))]
-        return [(label, (url or "").strip())
-                for label, url in pairs if (url or "").strip()]
+        pairs = [(0, self.cfg.get("UPDATER_CODE_REPO")),
+                 (1, self.cfg.get("UPDATER_CODE_REPO_BACKUP"))]
+        return [(repo_label(url, index), url.strip())
+                for index, url in pairs if (url or "").strip()]
 
 
 def make_code_signal_store(cfg):
