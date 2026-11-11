@@ -1045,6 +1045,9 @@ def main():
     _console("统一 RUN 启动：服务=%s 数据后端=%s 轮询=%s 秒"
              % (",".join(s.name for s in services),
                 cfg.get("UPDATER_BACKEND"), poll))
+    # 看门狗尽早起：启动自检 / 启动同步 / 主循环都可能被网络 git 操作占住数分钟，
+    # 通知不能等它们；线程只读标记文件，不依赖 bots 与装配结果。
+    start_notify_watcher()
     preflight(cfg, root_store, services, service_stores,
               root_signals, signal_stores)
     before_fp = self_fingerprint()
@@ -1058,8 +1061,6 @@ def main():
     bots = {s.name: BotProcess(s) for s in services}
     for b in bots.values():
         b.start()
-    # 看门狗走独立线程：主循环可能被网络 git 检查占住数分钟，通知不能等它
-    start_notify_watcher()
     self_fp = self_fingerprint()
     crashes = {s.name: 0 for s in services}
     crash_since = {s.name: time.time() for s in services}
