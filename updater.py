@@ -726,12 +726,24 @@ class GitRepoStore(object):
                 cwd=self.mirror)
             if code != 0 or not commit:
                 raise RuntimeError("GIT 建提交失败：%s" % (err or "")[:200])
-            code, out, err = git_cmd(
-                ["push", self.url, "%s:refs/heads/%s" % (commit, self.branch)],
-                cwd=self.mirror)
-            if code != 0:
+            # 回写上传：先试配置协议，失败自动试另一种（ssh⇄https），与 refresh 兜底一致
+            push_urls = [self.url]
+            alt = derive_alternate_url(self.url)
+            if alt and alt != self.url:
+                push_urls.append(alt)
+            pushed = False
+            last_err = ""
+            for u in push_urls:
+                code, out, err = git_cmd(
+                    ["push", u, "%s:refs/heads/%s" % (commit, self.branch)],
+                    cwd=self.mirror)
+                if code == 0:
+                    pushed = True
+                    break
+                last_err = (err or out)[:200]
+            if not pushed:
                 raise RuntimeError("GIT 上传失败（可能被别的提交抢先）：%s"
-                                   % (err or out)[:200])
+                                   % last_err)
             git_cmd(["update-ref", self.base_ref, commit], cwd=self.mirror)
         finally:
             for p in (blob_file, idx_file):

@@ -38,8 +38,9 @@ python run.py
    回写就是 `git commit` + `git push`，不需要任何 API 或 token。
 2. 启动自检：git、`services.json`、数据后端、GIT 双源拷贝连通性；
    有问题只告警，照常用本地版本继续运行。
-3. 代码同步：用 GIT 指令把两个公共库都 `fetch` 拷贝下来，比 commit 版本选最新，
-   本地领先不回退，`merge --ff-only` 落地；两个源都失败报「数据拉取异常」，作废本轮但不影响服务。
+3. 代码同步：以码云（Gitee）为单一事实源，`fetch` 比 commit 版本，按「本地领先则上推、落后则
+   `merge --ff-only` 拉取、分叉不动」做双向同步；主协议（SSH / HTTPS）失败自动试另一种，
+   都不通报「数据拉取异常」，作废本轮但不影响服务。
 4. 按 `services.json` 拉起服务（当前只有 `wm-bot` → `wm-bot/python/qq_bot.py`）；
    服务崩溃在一个时间窗口内最多自动拉起 3 次，超过就如实记日志；
    窗口过期或代码更新后会重新给机会，不会永久不再拉起。
@@ -64,7 +65,7 @@ python run.py
 | 代码 | 本公共库，提交后 push 到主库（备用库镜像保持同步） | 独立的代码版本轮询发现新 commit，自动同步 + 迁移；私有库没动也会触发 |
 | 加服务 / 多机分工 | `services.json`、`SERVICES_ENABLED`、`UPDATER_DATA_NAMESPACE` | 各服务独立信号，互不惊动 |
 
-改完必须 push：本地提交没推上去，服务端 GIT 双源拷贝也拉不到。
+改完必须 push：本地提交没推上去，服务端 GIT 拷贝也拉不到。
 
 ### 停止与日志
 
@@ -123,9 +124,9 @@ python run.py
 ### 准备
 
 - 装 Python 3 与 git（Termux：`pkg install git python ca-certificates`）。
-- **两个私有库地址各有一条能免密 `git fetch` / `git push` 的通道**：本机已保存 git 凭证就直接用
-  HTTPS（如 `https://github.com/你的账号/你的私有库.git`）；手机 / 没存凭证的机器用 SSH。
-  两端是同一个库的两份镜像，不要求同一种方式，谁通就用谁。
+- **码云（Gitee）私有库地址要有能免密 `git fetch` / `git push` 的通道**：本机已保存 git 凭证就直接用
+  HTTPS（如 `https://gitee.com/你的账号/你的私有库.git`）；手机 / 没存凭证的机器用 SSH。
+  SSH 与 HTTPS 两种协议谁通就用谁（同一仓库自动互备），不要求同一种方式。
 - **不需要任何密钥 / API / 第三方接口**：读文件、上传回写全用 git 指令，
   凭据由本机 git 自己保管，程序不读也不存。
 - **不用填任何仓库地址**：私有库根目录的 `update.cfg` 就是真实配置，clone 下来自带。

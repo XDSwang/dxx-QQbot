@@ -82,6 +82,8 @@ DEFAULTS = {
     "UPDATER_INSTANCE_ID": "default",
     "UPDATER_POLL_SECONDS": "10",
     "UPDATER_GIT_PULL": "1",
+    # 本地领先码云时自动上推（双向同步的「推」那一侧）；分叉 / 工作区脏时不推
+    "UPDATER_CODE_PUSH": "1",
     "UPDATER_CONFIG_MERGE": "structure",
     # 方案 A：按公共模板对账后，只有出现新字段才把结构回写私有库（避免每轮空提交）
     "UPDATER_PUSH_CONFIG": "1",
@@ -529,11 +531,57 @@ def restart_self(bots):
     return True
 
 
-def git_pull(cfg):
-    """代码同步：用 GIT 指令把两个公共库接口都拷贝下来，比版本用最新的那份。
+def _code_repo_label(url, fallback):
+    """按 host 给代码源起名，避免把 Gitee 写死成「GitHub」。"""
+    host = updater.normalize_host(url)
+    if "gitee" in host:
+        return "码云(Gitee)"
+    if "github" in host:
+        return "GitHub"
+    return fallback
 
-    一个接口因网络失败就用拷贝成功的那个继续判断；两个都失败才算
-    「数据拉取异常」，整次作废。本地版本比远端新时不回退、不覆盖本地较新的代码。
+
+def _code_push(cfg, label, sha, branch, target):
+    """本地领先码云时上推：先试配置协议，失败自动试另一种（ssh⇄https）。
+
+    参数：
+      cfg：运行配置（取 UPDATER_CODE_REPO 作为上推目标，derive_alternate_url 兜底另一种协议）
+      label：源名称（仅日志/提示用）
+      sha：本地领先的那条提交（仅日志展示）
+      branch：上推的目标分支
+      target：实际 fetch 到的那个源地址（上推回同一远端，避免推错仓库）
+    副作用：向码云远端 push 本地 HEAD；工作区有未提交改动时**不**上推。
+    前置：调用方已确认本地领先（远端是本地祖先）。
+    """
+    dirty, _, _ = _git(["status", "--porcelain"])
+    if dirty.strip():
+        updater.flog("[%s] 工作区有未提交改动，暂不自动上推（先本地提交再上推）" % label)
+        return True, "本地领先码云，但工作区有未提交改动，暂不自动上推（%s）" % label
+    candidates = [target]
+    alt = updater.derive_alternate_url(target)
+    if alt and alt != target:
+        candidates.append(alt)
+    last_err = ""
+    for cand in candidates:
+        code, out, err = _git(["push", cand, "HEAD:refs/heads/%s" % branch])
+        if code == 0:
+            updater.flog("[%s] 已上推本地领先提交到码云：%s" % (label, sha[:8]))
+            return True, "已上推本地领先提交到码云（%s）" % label
+        last_err = (err or out)[:200]
+        updater.flog("[%s] 代码上推失败（%s）：%s"
+                     % (label, updater.normalize_host(cand), last_err))
+    return False, "%s：本地领先但上推失败 | %s" % (updater.DATA_ANOMALY, last_err)
+
+
+def git_pull(cfg):
+    """代码同步：GIT 指令把【单一事实源（默认码云 Gitee）】拷贝下来，按
+    「本地领先则上推、落后则拉取、分叉不动」做双向同步。
+
+    源地址由 update.cfg 的 UPDATER_CODE_REPO（主）与 UPDATER_CODE_REPO_BACKUP（备）
+    提供；每个地址再经 derive_alternate_url 自动试另一种协议（ssh⇄https）兜底。
+    不配置备份时只检测主源——收口后主源即码云，GitHub 两个地址不进入判定。
+    本地比远端新（领先）时上推；比远端旧（落后）时 ff-only 合并拉取；分叉时保留
+    本地、记告警，绝不互覆盖。
     """
     if _off(cfg.get("UPDATER_GIT_PULL", "1")):
         return True, "已关闭"
@@ -543,10 +591,10 @@ def git_pull(cfg):
         # 老部署只配了 origin：把地址解析出来，节流闸门才能按 host 归一排队
         _, primary, _ = _git(["config", "--get", "remote.origin.url"])
         primary = (primary or "").strip()
-    sources = [("主库(GitHub)", primary or "origin")]
+    sources = [(_code_repo_label(primary, "主库"), primary or "origin")]
     backup = (cfg.get("UPDATER_CODE_REPO_BACKUP") or "").strip()
     if not _off(cfg.get("UPDATER_FAILOVER", "1")) and backup:
-        sources.append(("备用库(Gitee)", backup))
+        sources.append((_code_repo_label(backup, "备用库"), backup))
     found = []
     failures = []
     for idx, (label, target) in enumerate(sources):
@@ -571,21 +619,35 @@ def git_pull(cfg):
         if c2 or c3 or not sha or not ts.isdigit():
             failures.append("%s: 读不到版本" % label)
             continue
-        found.append((int(ts), -idx, label, sha))
+        found.append((int(ts), -idx, label, sha, target))
     if not found:
-        updater.flog("两个公共库接口的 GIT 拷贝均失败")
-        return False, "%s：主库与备用公共库 git fetch 均失败 | %s" % (
+        updater.flog("代码源 GIT 拷贝均失败")
+        return False, "%s：代码源 git fetch 均失败 | %s" % (
             updater.DATA_ANOMALY, " | ".join(failures)[:300])
-    ts, _, label, sha = max(found)
-    # 本地新用本地：本地 HEAD 的提交时间不早于远端就不回退
-    lc, lts, _ = _git(["log", "-1", "--format=%ct", "HEAD"])
-    if lc == 0 and lts.isdigit() and int(lts) >= ts:
-        return True, "本地版本已是最新，不回退（%s）" % label
-    code, out, err = _git(["merge", "--ff-only", sha])
-    if code != 0:
-        return False, "%s：%s 拷贝成功但无法快进合并 | %s" % (
-            updater.DATA_ANOMALY, label, (err or out)[:300])
-    return True, ("%s: " % label) + (out or ("已同步到 %s" % sha[:8]))[:200]
+    ts, _, label, sha, target = max(found)
+    lc, local_sha, _ = _git(["rev-parse", "HEAD"])
+    if lc != 0 or not local_sha:
+        return False, "%s：读不到本地 HEAD，放弃同步" % updater.DATA_ANOMALY
+    if sha.strip() == local_sha.strip():
+        return True, "本地版本已是最新，不回退也不上推（%s）" % label
+    # 远端是本地祖先 → 本地领先 → 上推（默认开，UPDATER_CODE_PUSH 可关）
+    a1, _, _ = _git(["merge-base", "--is-ancestor", sha, local_sha])
+    if a1 == 0:
+        if _off(cfg.get("UPDATER_CODE_PUSH", "1")):
+            return True, "本地领先码云，已关闭自动上推（%s）" % label
+        return _code_push(cfg, label, sha, branch, target)
+    # 本地是远端祖先 → 本地落后 → ff-only 拉取
+    a2, _, _ = _git(["merge-base", "--is-ancestor", local_sha, sha])
+    if a2 == 0:
+        code, out, err = _git(["merge", "--ff-only", sha])
+        if code != 0:
+            return False, "%s：%s 拷贝成功但无法快进合并 | %s" % (
+                updater.DATA_ANOMALY, label, (err or out)[:300])
+        return True, ("%s: " % label) + (out or ("已同步到 %s" % sha[:8]))[:200]
+    # 分叉：都不动，保留本地，记告警
+    updater.elog("[%s] 本地与码云分叉，保留本地未自动合并/上推" % label,
+                 "远端 %s 本地 %s" % (sha[:8], local_sha[:8]))
+    return True, "本地与码云分叉，保留本地（%s）" % label
 
 
 def sync_code(cfg):
