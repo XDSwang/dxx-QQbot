@@ -159,19 +159,31 @@ class WSConn:
         # 那部分剩余字节从这里接上，否则第一帧（如 op10 Hello）会被吞掉。
         self._rbuf = bytes(initial or b"")
         self._lock = threading.Lock()
+        # 本帧是否已经开始解析（已从接收缓冲里消费过字节）。读超时只在它为
+        # False（真空闲、一个字节都没读）时才向上抛，供调用方发心跳；
+        # 帧读了一半超时必须内部继续等，否则缓冲里剩下的 payload 会被下次
+        # 当成新帧头，整条连接从此解析错位。
+        self._frame_started = False
 
     def _read_exact(self, n):
         while len(self._rbuf) < n:
-            chunk = self.sock.recv(4096)
+            try:
+                chunk = self.sock.recv(4096)
+            except socket.timeout:
+                if self._frame_started:
+                    continue        # 帧已开始解析：超时不能打断，继续等剩余字节
+                raise               # 缓冲全空 = 真空闲，交给上层（发心跳后继续读）
             if not chunk:
                 raise ConnectionError("socket closed")
             self._rbuf += chunk
         out = self._rbuf[:n]
         self._rbuf = self._rbuf[n:]
+        self._frame_started = True
         return out
 
     def read_frame(self):
         """读取并解析一个帧，返回 (fin, opcode, payload)。已自动处理掩码解码。"""
+        self._frame_started = False
         hdr = self._read_exact(2)
         fin = (hdr[0] & 0x80) != 0
         opcode = hdr[0] & 0x0F

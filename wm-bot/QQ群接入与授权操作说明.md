@@ -20,7 +20,7 @@
 | 长什么样 | 纯数字，例如 `123456789`（示例） | 字母数字串，例如 `EXAMPLE_OPENID_A1B2C3...`（示例） |
 | 在哪用 | QQ 客户端加群、管理端「添加群号 / 授权群聊」 | `wm-bot/python/data/groups.txt` 白名单 |
 | 管什么 | 机器人**能不能进这个群、能不能收到群消息** | 我们的程序**要不要回这个群** |
-| 从哪来 | QQ 里直接看到的群号 / 管理端下拉选 | 群里 @ 一次，从 `data/bot_flow.log` 抄 |
+| 从哪来 | QQ 里直接看到的群号 / 管理端下拉选 | 群里 @ 一次，从 `logs/dxx-QQbot/bot_flow.log` 抄 |
 | 能不能互换 | **不能**。数字群号填进 `groups.txt` 会永远静默 | 同左 |
 
 一句话：**平台授权用数字群号，项目白名单用 group_openid，两件事都要做，缺一个都不回。**
@@ -107,7 +107,7 @@
    - `python qq_bot.py --allow-all-groups`
    - 或把 `data/config.txt` 的 `WM_QQ_ALLOW_ALL_GROUPS` 改成 `1`
 2. 在群里**从 @ 列表点选机器人**（手打昵称不触发），发 `WM Boltor Prime`（或 `翻译 Boltor` 查名称对照），等它回一条。
-3. 打开 `data/bot_flow.log`，找 `群@消息 group_openid=...`，抄后面那串字母数字。
+3. 打开 `logs/dxx-QQbot/bot_flow.log`，找 `群@消息 group_openid=...`，抄后面那串字母数字。
 4. 用记事本打开脚本同目录的 `data/groups.txt`，单独一行写进去，`#` 后可写备注：
 
    ```text
@@ -131,7 +131,7 @@
 - [ ] 发一句闲聊，机器人不回（静默规则正常）
 - [ ] 在另一个没写进白名单的群 @ 它，不回（白名单隔离正常）
 - [ ] 私聊机器人发 `WM Boltor Prime`，能回（私聊不受白名单限制）
-- [ ] `data/bot_flow.log` 里没有 AppSecret（本来就不记录 secret；日志按天归档保留，重启不再清空）
+- [ ] `logs/dxx-QQbot/bot_flow.log` 里没有 AppSecret（本来就不记录 secret；日志按天归档保留，重启不再清空）
 
 ---
 

@@ -75,12 +75,15 @@ python run.py
   pid 复用不会误拒启动）；且同一个 AppID 只能有一条网关长连接。
   锁所在文件系统不支持 `flock`（手机共享存储常见）时会降级为无锁并记异常日志，
   不会因此拒绝启动。
-- 流程日志 `data/updater_flow.log`、异常日志 `data/updater_error.log`、
-  机器人收发日志 `wm-bot/python/data/bot_flow.log`、
-  链路日志 `wm-bot/python/data/selfcheck_trace.log`。三份流程日志都是当天追加、
-  重启不清空，跨天归档成同目录 `<名字>-YYYY-MM-DD.log`；异常日志仍是覆盖式
-  （只留最近一次异常）。保留天数由 `WM_FLOW_LOG_DAYS` 统一设定（单位天，
-  可填 7 / 3 / 1，超期归档自动清理，0 = 不清理），不会无限增长。
+- 日志全部写在【项目外层的日志根】`../logs/<项目名>/`（手机即
+  `/sdcard/Download/logs/dxx-QQbot/`），既不进项目 git 仓库、也不混进私有库数据：
+  流程日志 `updater_flow.log`、异常日志 `updater_error.log`、
+  机器人收发日志 `bot_flow.log`、链路日志 `selfcheck_trace.log`。
+  三份流程日志都是当天追加、重启不清空，跨天归档成同目录 `<名字>-YYYY-MM-DD.log`；
+  异常日志仍是覆盖式（只留最近一次异常）。保留天数由 `WM_FLOW_LOG_DAYS` 统一设定
+  （单位天，可填 7 / 3 / 1，超期归档自动清理，0 = 不清理），不会无限增长。
+- 运行数据（`data/`、`wm-bot/python/data/`）与日志分开：数据随私有库对账，
+  日志只在本机、绝不进任何仓库。
 
 ### 无人值守（搬到手机上不管了）
 

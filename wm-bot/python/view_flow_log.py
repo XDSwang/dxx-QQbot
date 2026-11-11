@@ -11,10 +11,12 @@ view_flow_log.py — 独立查流程日志（零依赖，不 import 项目任何
     python view_flow_log.py --log updater         查更新器流程日志
     python view_flow_log.py --log trace           查自检 / 链路日志
 
-三份流程日志都按天归档（命名与写入端一致，这里写死以保持脚本独立）：
-    bot      data/bot_flow.log             → bot_flow-YYYY-MM-DD.log
-    trace    data/selfcheck_trace.log      → selfcheck_trace-YYYY-MM-DD.log
-    updater  ../../data/updater_flow.log  → updater_flow-YYYY-MM-DD.log
+三份流程日志都按天归档（命名与写入端一致，这里写死以保持脚本独立），
+统一写在【项目外层的日志根】：<项目>/../logs/<项目>/
+（手机即 /sdcard/Download/logs/dxx-QQbot/，日志不进项目仓库、不混进私有库数据）：
+    bot      bot_flow.log             → bot_flow-YYYY-MM-DD.log
+    trace    selfcheck_trace.log      → selfcheck_trace-YYYY-MM-DD.log
+    updater  updater_flow.log         → updater_flow-YYYY-MM-DD.log
 当天记录读固定文件，往前的日子读归档；路径全部基于本文件所在目录解析，
 整个文件夹拷到任意位置都能用。
 """
@@ -23,21 +25,31 @@ import datetime
 import os
 import sys
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-LOG_DIR = os.path.join(HERE, "data")
+HERE = os.path.dirname(os.path.abspath(__file__))          # <项目>/wm-bot/python
+_PROJECT = os.path.dirname(os.path.dirname(HERE))          # <项目>
+LOG_DIR = os.path.join(os.path.dirname(_PROJECT), "logs",
+                       os.path.basename(_PROJECT))
+# 旧版把日志写在项目内 data/：新目录还没建时回退读旧位置，升级当口也能看日志
+LEGACY_DIR = os.path.join(HERE, "data")
 CURRENT_NAME = "bot_flow.log"
 ARCHIVE_PREFIX = "bot_flow-"
 ARCHIVE_SUFFIX = ".log"
 
 
+def _log_root():
+    """返回实际可读的日志根：优先项目外层 logs/，它不存在时回退旧 data/。参数：无。"""
+    return LOG_DIR if os.path.isdir(LOG_DIR) else LEGACY_DIR
+
+
 def log_spec(kind):
-    """返回 (目录, 当天文件名, 归档前缀)；bot 用模块全局，离线测试可 patch。"""
+    """返回 (目录, 当天文件名, 归档前缀)；三份日志现在同在项目外层日志根。"""
+    root = _log_root()
     if kind == "bot":
-        return LOG_DIR, CURRENT_NAME, ARCHIVE_PREFIX
+        return root, CURRENT_NAME, ARCHIVE_PREFIX
     if kind == "trace":
-        return os.path.join(HERE, "data"), "selfcheck_trace.log", "selfcheck_trace-"
+        return root, "selfcheck_trace.log", "selfcheck_trace-"
     if kind == "updater":
-        return os.path.join(HERE, "..", "..", "data"), "updater_flow.log", "updater_flow-"
+        return root, "updater_flow.log", "updater_flow-"
     raise ValueError("未知日志类型：%s" % kind)
 
 

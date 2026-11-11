@@ -109,7 +109,7 @@ def build_diagnostic():
     # 5) 出图模式
     out.append("【出图模式 WM_WS_CARD】" + (os.environ.get("WM_WS_CARD") or "always"))
     # 6) 消息链路三层（2026-11-09 叠加，上面原有检查内容一条不删）
-    out.append("【消息链路三层】①收到 → ②组装 → ③已发送，逐条落盘 data/selfcheck_trace.log")
+    out.append("【消息链路三层】①收到 → ②组装 → ③已发送，逐条落盘 项目外层 logs/dxx-QQbot/selfcheck_trace.log（手机 /sdcard/Download/logs/dxx-QQbot/）")
     out.append("   收到层没记录 = 服务已被冻结/结束；只有收到没组装 = handler 没回；")
     out.append("   没有已发送 = 发送通道失败。第 3 层记代码层原样 mk 原文（含图片链接）。")
     out.append("   本条自检即一条真实样本：能记下「收到」就证明服务还活着。")
@@ -131,7 +131,7 @@ def build_selfcheck_reply(force_text=False):
     if not isinstance(img, ImageReply):
         return img
     img.tail = ("🔧 自检链路三层：①收到 → ②组装 → ③已发送（逐条落盘，以服务端日志为准）\n"
-                "日志：data/selfcheck_trace.log｜第 3 层记完整 MK 原文（字符串 + 图片链接）")
+                "日志：项目外层 logs/dxx-QQbot/selfcheck_trace.log｜第 3 层记完整 MK 原文（字符串 + 图片链接）")
     return img
 
 

@@ -103,16 +103,31 @@ import drops
 import wm
 
 # ---------------- 按天保留的运行流程日志 ----------------
-# 当天仍写固定 data/bot_flow.log，但改成追加（重启不再清空，下午的证据不丢）；
-# 跨天把旧文件归档成 data/bot_flow-YYYY-MM-DD.log，超出保留天数的归档自动清理。
+# 当天仍写固定 bot_flow.log，但改成追加（重启不再清空，下午的证据不丢）；
+# 跨天把旧文件归档成 bot_flow-YYYY-MM-DD.log，超出保留天数的归档自动清理。
+# 目录在【项目外层】logs/<项目名>/（见 project_log_dir），不写进项目仓库。
 # 参数 WM_FLOW_LOG_DAYS：单位「天」，可填 7 / 3 / 1；0 = 永不清理；缺省 7。
 # ⭐异常规范代码 | 用户：dxx | 日期：2026-11-09 | 违反：通用规范 1.3（流程日志按日期滚动生成多份） |
 # 原因：用户明确要求按天保留、可设保留天数；非临时实现，同按 1.4 锁进本组函数 |
 # 隔离：仅本组函数内，归档命名 / 日期判定 / 清理都由统一入口提供，不扩散到业务代码。
 import datetime
-LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+
+
+def project_log_dir():
+    """日志目录：项目目录的上一层 / logs / 项目名（手机 /sdcard/Download/logs/<项目>）。
+
+    日志一律不写进项目内：项目本身是 git 仓库，日志进去会被跟踪 / 提交 / 推来推去；
+    运行数据仍走各自 data/（已在 .gitignore 中排除，按私有库对账）。
+    参数：无；返回日志目录绝对路径（不保证已存在，调用方 makedirs）。
+    """
+    here = os.path.dirname(os.path.abspath(__file__))        # <项目>/wm-bot/python
+    project = os.path.dirname(os.path.dirname(here))          # <项目>
+    return os.path.join(os.path.dirname(project), "logs", os.path.basename(project))
+
+
+LOG_DIR = project_log_dir()
 _LOG_PATH = os.path.join(LOG_DIR, "bot_flow.log")
-os.makedirs(LOG_DIR, exist_ok=True)   # 全新拷贝时 data/ 可能还不存在
+os.makedirs(LOG_DIR, exist_ok=True)   # 外层 logs/ 可能还没建
 FLOW_LOG_PREFIX = "bot_flow-"
 FLOW_LOG_SUFFIX = ".log"
 FLOW_LOG_KEEP_DAYS = 7
@@ -230,8 +245,7 @@ def flog(msg, now=None):
 # ⭐异常规范代码 | 用户：dxx | 日期：2026-11-09 | 违反：通用规范 1.3（按日期滚动生成多份日志） |
 # 原因：用户明确要求链路记录单独成文件、逐条落盘且不能无限增长；同按 1.4 锁进本组函数 |
 # 隔离：仅本组函数内，归档命名 / 日期判定 / 清理都由统一入口提供。
-TRACE_LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                              "data", "selfcheck_trace.log")
+TRACE_LOG_PATH = os.path.join(LOG_DIR, "selfcheck_trace.log")
 TRACE_STAGES = ("收到", "组装", "已发送", "连接", "静默")
 TRACE_LOG_PREFIX = "selfcheck_trace-"
 _trace_log_day = None
@@ -268,6 +282,11 @@ GATEWAY_PROOF_SECONDS = 300        # 网关存活存证写入间隔（证明进�
 # 每次重连都能 READY，却一条 op1 都不发，60s 后必被网关关连接。只有阻塞在
 # socket 上的读循环会被网络事件唤醒，所以由它在收到任意帧时校验并补发。
 GATEWAY_HEARTBEAT_GRACE = 8.0     # 间隔 + 8s 仍没发出 op1 = 心跳链断了（< 网关 60s 踢线）
+# 2026-11-11 手机实测：Timer 子线程可能整条不触发（日志：Hello 后零条 op1，
+# 60s 整被网关 socket closed）。读循环是主线程、一定活着，但它原先只能「收到帧」
+# 时校验心跳——群里安静时永远等不到帧。故把 socket 读超时压到心跳间隔的这个倍数：
+# 空闲超时本身就是一次心跳时机，由读循环亲自补发，彻底不依赖 Timer 线程。
+GATEWAY_IDLE_FACTOR = 0.75
 
 
 def gateway_is_stale(last_frame_at, last_ack_at, now, interval, factor):
@@ -953,6 +972,11 @@ class OfficialBot:
         while not self._stop.is_set():
             try:
                 typ, payload = conn.recv_message()
+            except (socket.timeout, TimeoutError):
+                # 空闲读超时 = 该发心跳了，不是断线。由读循环主线程亲自补发，
+                # 不依赖可能被冻结/未调度的 Timer 子线程，然后继续读下一帧。
+                self._idle_heartbeat(conn)
+                continue
             except Exception as e:
                 raise RuntimeError(f"网关读取失败: {e}")
             now = time.time()
@@ -983,6 +1007,7 @@ class OfficialBot:
                 interval = pkt.get("d", {}).get("heartbeat_interval", 45000) / 1000.0
                 flog(f"Hello：心跳间隔 {interval}s，开始心跳并 Identify")
                 self._start_heartbeat(conn, interval)
+                self._apply_idle_timeout(conn, interval)
                 self._identify(conn, token)
             elif op == 11:  # Heartbeat ACK
                 self._last_ack_at = now
@@ -1104,6 +1129,45 @@ class OfficialBot:
         except Exception as e:
             flog(f"读循环兜底补发心跳失败: {e}")
         self._start_heartbeat(conn, self._hb_interval)
+
+    def _apply_idle_timeout(self, conn, interval):
+        """动作：把网关 socket 的读超时压到心跳间隔的 0.75 倍，让「空闲超时」成为心跳触发点。
+
+        参数：
+          conn：当前网关连接（WSConn，内部持有已 TLS 包装的 socket）
+          interval：Hello 下发的心跳间隔（秒）
+        返回：无。
+        副作用：改 socket 读超时；失败只记链路日志、沿用原超时，不影响收发。
+        """
+        try:
+            conn.sock.settimeout(max(5.0, float(interval) * GATEWAY_IDLE_FACTOR))
+            flog(f"网关读超时设为 {max(5.0, float(interval) * GATEWAY_IDLE_FACTOR):.1f}s"
+                 f"（空闲即由读循环发心跳）")
+        except Exception as e:
+            flog(f"设置网关读超时失败（沿用原超时）: {e}")
+
+    def _idle_heartbeat(self, conn):
+        """动作：读循环空闲超时后补发一次 op1 心跳（不依赖 Timer 子线程）。
+
+        参数：
+          conn：当前网关连接
+        返回：是否真的发出了心跳（离上次心跳未到 0.75 个周期则只忽略）。
+        副作用：向网关发 op1、更新最近心跳时间、写流程日志。前置：Hello 已下发间隔。
+        """
+        now = time.time()
+        interval = float(self._hb_interval or 0.0)
+        if interval <= 0:
+            return False
+        if (now - float(self._last_hb_at or 0.0)) < interval * GATEWAY_IDLE_FACTOR:
+            return False    # Timer 链还正常，别重复发
+        try:
+            conn.send_text(json.dumps({"op": 1, "d": self._seq}))
+            self._last_hb_at = now
+            flog(f"空闲心跳(op1) seq={self._seq}：由读循环主线程发送")
+            return True
+        except Exception as e:
+            flog(f"空闲心跳发送失败: {e}")
+            return False
 
     def _identify(self, conn, token):
         payload = {
@@ -1567,7 +1631,7 @@ def main():
     ca = bot_config.ensure_ssl_ca()
     if ca:
         print(f"[ssl] 已启用 CA 根证书：{ca}", file=sys.stderr)
-    wm.LOG_HOOK = flog    # 把缓存判定 / 刷新耗时 / 失败原因记进 data/bot_flow.log
+    wm.LOG_HOOK = flog    # 把缓存判定 / 刷新耗时 / 失败原因记进 bot_flow.log（项目外层 logs/）
     wm.reset_all_locks()   # 清掉上次可能残留的后台刷新锁
     appid = os.environ.get("WM_QQ_APPID")
     secret = os.environ.get("WM_QQ_SECRET")

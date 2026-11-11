@@ -41,6 +41,19 @@ SIGNAL_DIR = HERE / "signals"
 
 ERROR_LOG = STATE_DIR / "updater_error.log"     # 异常日志：覆盖式，只记异常
 FLOW_LOG = STATE_DIR / "updater_flow.log"       # 流程日志：追加式，正常操作也记
+
+# 日志统一写【项目外层】的 logs/<项目名>/（手机 /sdcard/Download/logs/dxx-QQbot/）：
+# 项目本身是 git 仓库，日志留在里面会被跟踪 / 提交；data/ 只放运行状态与私有库数据。
+LOG_DIR = HERE.parent / "logs" / HERE.name
+ERROR_LOG = LOG_DIR / "updater_error.log"       # 异常日志：覆盖式，只记异常
+FLOW_LOG = LOG_DIR / "updater_flow.log"         # 流程日志：追加式，正常操作也记
+try:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+except OSError:
+    # 外层建不出来（只读挂载等）：退回项目内 data/，宁可日志进仓库也别丢日志
+    LOG_DIR = STATE_DIR
+    ERROR_LOG = LOG_DIR / "updater_error.log"
+    FLOW_LOG = LOG_DIR / "updater_flow.log"
 PACE_FILE = STATE_DIR / "updater_pace.json"     # 同域名节流状态（落盘）
 STATE_FILE = STATE_DIR / "update_state.json"    # 全局指纹（无服务归属时用）
 BACKUP_ROOT = STATE_DIR / "backup"

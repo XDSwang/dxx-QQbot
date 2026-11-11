@@ -166,7 +166,7 @@ def _entry_is_real(entry):
 
 
 # ----------------------------- 运行流程日志 -----------------------------
-# 由 qq_official 注入 flog（写进 data/bot_flow.log）；CLI / 测试未注入时静默。
+# 由 qq_official 注入 flog（写进项目外层 logs/<项目>/bot_flow.log）；CLI / 测试未注入时静默。
 LOG_HOOK = None
 
 
