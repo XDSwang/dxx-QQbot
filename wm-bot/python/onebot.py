@@ -164,6 +164,10 @@ class WSConn:
         # 帧读了一半超时必须内部继续等，否则缓冲里剩下的 payload 会被下次
         # 当成新帧头，整条连接从此解析错位。
         self._frame_started = False
+        # 每收到任意帧（含 ping / pong / continuation）后回调一次：上层用它维持
+        # 应用层心跳。服务端若用 WebSocket ping 保活，读超时永远等不到，应用层
+        # op1 就会被整段漏发（现象：READY 后 60s 被网关 socket closed）。
+        self.heartbeat_hook = None
 
     def _read_exact(self, n):
         while len(self._rbuf) < n:
@@ -204,6 +208,14 @@ class WSConn:
         frags = []
         while True:
             fin, opcode, payload = self.read_frame()
+            # 每一帧（含被内部吞掉的 ping / pong）都给上层一次维持心跳的机会：
+            # 服务端用 ping 保活时读超时永远不触发，不在这里回调就永远发不出 op1。
+            hook = self.heartbeat_hook
+            if hook is not None:
+                try:
+                    hook()
+                except Exception:
+                    pass
             if opcode == 0x8:          # close
                 return ("close", payload)
             if opcode == 0x9:          # ping -> 回 pong

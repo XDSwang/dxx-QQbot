@@ -286,7 +286,8 @@ GATEWAY_HEARTBEAT_GRACE = 8.0     # 间隔 + 8s 仍没发出 op1 = 心跳链断�
 # 60s 整被网关 socket closed）。读循环是主线程、一定活着，但它原先只能「收到帧」
 # 时校验心跳——群里安静时永远等不到帧。故把 socket 读超时压到心跳间隔的这个倍数：
 # 空闲超时本身就是一次心跳时机，由读循环亲自补发，彻底不依赖 Timer 线程。
-GATEWAY_IDLE_FACTOR = 0.75
+GATEWAY_IDLE_FACTOR = 0.4      # socket 读超时 = 心跳间隔 × 该值（比心跳来得早）
+GATEWAY_HB_MIN_GAP = 0.75      # 距上次心跳不足「间隔 × 该值」就不重复补发
 
 
 def gateway_is_stale(last_frame_at, last_ack_at, now, interval, factor):
@@ -1008,6 +1009,9 @@ class OfficialBot:
                 flog(f"Hello：心跳间隔 {interval}s，开始心跳并 Identify")
                 self._start_heartbeat(conn, interval)
                 self._apply_idle_timeout(conn, interval)
+                # 任意帧（含服务端的 WebSocket ping / pong）到达都校验一次心跳：
+                # 服务端用 ping 保活时读超时永不触发，不挂这个钩子就一条 op1 都发不出。
+                conn.heartbeat_hook = lambda: self._idle_heartbeat(conn)
                 self._identify(conn, token)
             elif op == 11:  # Heartbeat ACK
                 self._last_ack_at = now
@@ -1131,7 +1135,7 @@ class OfficialBot:
         self._start_heartbeat(conn, self._hb_interval)
 
     def _apply_idle_timeout(self, conn, interval):
-        """动作：把网关 socket 的读超时压到心跳间隔的 0.75 倍，让「空闲超时」成为心跳触发点。
+        """动作：把网关 socket 的读超时压到心跳间隔的 GATEWAY_IDLE_FACTOR 倍，让「空闲超时」成为心跳触发点。
 
         参数：
           conn：当前网关连接（WSConn，内部持有已 TLS 包装的 socket）
@@ -1158,7 +1162,7 @@ class OfficialBot:
         interval = float(self._hb_interval or 0.0)
         if interval <= 0:
             return False
-        if (now - float(self._last_hb_at or 0.0)) < interval * GATEWAY_IDLE_FACTOR:
+        if (now - float(self._last_hb_at or 0.0)) < interval * GATEWAY_HB_MIN_GAP:
             return False    # Timer 链还正常，别重复发
         try:
             conn.send_text(json.dumps({"op": 1, "d": self._seq}))
