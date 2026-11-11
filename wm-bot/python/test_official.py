@@ -221,10 +221,11 @@ class TestMixedImageMessage(unittest.TestCase):
                                  ctx or {}, msg_id)
 
     def test_one_message_with_tail(self):
-        """默认：只发 1 条图片消息，/w 指令作为 content 随图，不额外发文本。"""
+        """默认：1 条图文混排消息带 /w 指令，末尾附响应时间（单位秒）。"""
         self._reply()
         self.assertEqual(len(self.image_calls), 1)
-        self.assertEqual(self.image_calls[0][2], self.TAIL)
+        self.assertTrue(self.image_calls[0][2].startswith(self.TAIL))
+        self.assertRegex(self.image_calls[0][2], r"⏱ 响应时间 \d+\.\d 秒$")
         self.assertEqual(self.text_calls, [], "不能再有第二条文本消息")
         self.assertNotIn("wf.m", self.image_calls[0][2])
         self.assertNotIn("RabbitBot", self.image_calls[0][2])
@@ -235,14 +236,16 @@ class TestMixedImageMessage(unittest.TestCase):
                          "full_message": True})
         self.assertEqual(len(self.image_calls), 1)
         self.assertIsNone(self.image_calls[0][1], "不引用、不 @ 人")
-        self.assertEqual(self.image_calls[0][2], self.TAIL)
+        self.assertTrue(self.image_calls[0][2].startswith(self.TAIL))
+        self.assertIn(" 秒", self.image_calls[0][2])
         self.assertEqual(self.text_calls, [])
 
     def test_no_tail_is_single_image(self):
-        """没有 /w（帮助 / 世界状态等）时就是一条纯图，不补空文本。"""
+        """没有 /w（帮助 / 世界状态等）时仍是同一条图文消息，只带响应时间。"""
         self._reply(tail="")
         self.assertEqual(len(self.image_calls), 1)
-        self.assertIsNone(self.image_calls[0][2])
+        self.assertRegex(self.image_calls[0][2] or "",
+                         r"^⏱ 响应时间 \d+\.\d 秒$")
         self.assertEqual(self.text_calls, [])
 
     def test_switch_off_sends_two_messages(self):
@@ -252,7 +255,8 @@ class TestMixedImageMessage(unittest.TestCase):
         self.assertEqual(len(self.image_calls), 1)
         self.assertIsNone(self.image_calls[0][2])
         self.assertEqual(len(self.text_calls), 1)
-        self.assertEqual(self.text_calls[0][0], self.TAIL)
+        self.assertTrue(self.text_calls[0][0].startswith(self.TAIL))
+        self.assertRegex(self.text_calls[0][0], r"⏱ 响应时间 \d+\.\d 秒$")
 
     def test_mixed_rejected_falls_back_without_losing_whisper(self):
         """服务端拒绝混排（22006）：同一个 file_info 重发纯图 + 单独补文本。"""
@@ -269,14 +273,18 @@ class TestMixedImageMessage(unittest.TestCase):
         self.assertEqual(self.image_calls[1][0], "FI123")
         self.assertIsNone(self.image_calls[1][2])
         self.assertEqual(len(self.text_calls), 1)
-        self.assertEqual(self.text_calls[0][0], self.TAIL, "/w 指令不能丢")
+        self.assertTrue(self.text_calls[0][0].startswith(self.TAIL),
+                        "/w 指令不能丢")
+        self.assertRegex(self.text_calls[0][0], r"⏱ 响应时间 \d+\.\d 秒$")
 
     def test_tail_only_on_last_image(self):
         """多张卡片时只把 /w 并进最后一张，前面几张是纯图。"""
         self._reply(pngs=[b"1", b"2", b"3"])
         self.assertEqual(len(self.image_calls), 3)
-        self.assertEqual([c[2] for c in self.image_calls],
-                         [None, None, self.TAIL])
+        self.assertIsNone(self.image_calls[0][2])
+        self.assertIsNone(self.image_calls[1][2])
+        self.assertTrue(self.image_calls[2][2].startswith(self.TAIL))
+        self.assertRegex(self.image_calls[2][2], r"⏱ 响应时间 \d+\.\d 秒$")
         self.assertEqual(self.text_calls, [])
 
     def test_image_failure_falls_back_to_full_text(self):
@@ -1093,6 +1101,48 @@ class TestHeartbeatGuard(unittest.TestCase):
             with self.assertRaises(ValueError):
                 funcs[0]()
         self.assertEqual(len(funcs), 2, "hb 抛异常也必须排下一个 Timer")
+
+
+class TestReplyLatencySeconds(unittest.TestCase):
+    """响应时间统一用秒：用户端说明与服务端流程日志同单位，不带收到 / 回复时刻。"""
+
+    def test_note_is_seconds_only(self):
+        elapsed, note = qq_official.build_reply_latency(10.0, 13.5)
+        self.assertAlmostEqual(elapsed, 3.5)
+        self.assertEqual(note, "\n\n⏱ 响应时间 3.5 秒")
+        self.assertNotIn("收到", note)
+        self.assertNotIn(":", note)
+
+    def test_clock_rollback_is_zero(self):
+        elapsed, note = qq_official.build_reply_latency(20.0, 18.0)
+        self.assertEqual(elapsed, 0.0)
+        self.assertEqual(note, "\n\n⏱ 响应时间 0.0 秒")
+
+    def test_server_log_uses_same_seconds_unit(self):
+        with patch.object(qq_official, "flog") as fake_log:
+            qq_official.log_reply_latency(10.0, "文本(msg_type=0)", 3.5)
+        line = fake_log.call_args[0][0]
+        self.assertIn(" 秒", line)
+        self.assertIn("用户端显示 3.5 秒", line)
+        self.assertIn("通道=文本(msg_type=0)", line)
+
+    def test_at_command_reply_shows_seconds(self):
+        """@ 指令走文本通道也要带秒数，不能只有普通指令带。"""
+        bot = qq_official.OfficialBot("app", "sec", lambda t, c: "平原 3 条")
+        sent = []
+
+        def fake_send(token, appid, api_base, kind, target_id, content,
+                      msg_id=None):
+            sent.append(content)
+            return True, {"id": "ok"}
+
+        with patch.object(qq_official, "send_message", fake_send), \
+             patch.object(qq_official, "trace_chain", return_value=False), \
+             patch.object(qq_official, "flog"):
+            bot._dispatch_reply("TOK", "group", "G1", "dxx平原",
+                                {"at_me": True, "member_openid": "U1"}, "M1")
+        self.assertEqual(len(sent), 1)
+        self.assertRegex(sent[0], r"⏱ 响应时间 \d+\.\d 秒$")
 
 
 if __name__ == "__main__":

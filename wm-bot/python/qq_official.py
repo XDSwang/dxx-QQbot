@@ -236,35 +236,47 @@ def flog(msg, now=None):
         pass
 
 
-def build_reply_latency(recv_monotonic, recv_wall, now_monotonic, now_wall):
-    """动作：算本次回复已耗时，并生成随回复一起发出的时间戳说明。
+def format_latency_seconds(elapsed):
+    """动作：把耗时数值格式化成「X.X 秒」这一统一单位文本。
+
+    参数：
+      elapsed：耗时秒数；负数按 0 处理
+    返回：带「秒」单位的字符串，用户端消息与服务端流程日志共用同一格式。
+    副作用：无，纯计算，便于测试。
+    """
+    return "%.1f 秒" % max(0.0, float(elapsed))
+
+
+def build_reply_latency(recv_monotonic, now_monotonic):
+    """动作：算本次回复已耗时，并生成随回复一起发出的秒数说明。
 
     参数：
       recv_monotonic：收到消息时的 time.monotonic()
-      recv_wall：收到消息时的 time.time()
       now_monotonic：调用时刻的 time.monotonic()
-      now_wall：调用时刻的 time.time()
-    返回：(已耗时秒, 说明文本)；时钟回拨时耗时按 0 处理。
+    返回：(已耗时秒, 说明文本)。说明只给秒数、不给收到 / 回复时刻：手机与
+    服务端时钟可能不一致，统一成秒才能两边对照；时钟回拨时耗时按 0 处理。
     副作用：无，纯计算，便于测试。
     """
     elapsed = max(0.0, float(now_monotonic) - float(recv_monotonic))
-    recv_text = time.strftime("%H:%M:%S", time.localtime(float(recv_wall)))
-    now_text = time.strftime("%H:%M:%S", time.localtime(float(now_wall)))
-    note = "\n\n⏱ 收到 %s → 回复 %s（%.1fs）" % (recv_text, now_text, elapsed)
+    note = "\n\n⏱ 响应时间 " + format_latency_seconds(elapsed)
     return elapsed, note
 
 
-def log_reply_latency(recv_monotonic, way):
-    """动作：把「收到 → 送达」的真实耗时追加一条流程日志。
+def log_reply_latency(recv_monotonic, way, client_seconds=None):
+    """动作：把「收到 → 送达」的真实耗时追加一条流程日志（单位秒）。
 
     参数：
       recv_monotonic：收到消息时的 time.monotonic()
       way：实际送达的通道名，写进日志便于区分图片 / 文本
+      client_seconds：用户端消息里显示的秒数；None 表示这条回复没带注记
     返回：无。
     副作用：向流程日志追加一行；写日志失败由 flog 自己吞掉。
     """
     elapsed = max(0.0, time.monotonic() - float(recv_monotonic))
-    flog("响应耗时 %.2fs 收到→%s" % (elapsed, way))
+    shown = ("" if client_seconds is None
+             else " 用户端显示 " + format_latency_seconds(client_seconds))
+    flog("响应耗时 %s 通道=%s%s"
+         % (format_latency_seconds(elapsed), way, shown))
 
 
 # ---------------- 消息链路记录（主链三层 + 网关辅助层） ----------------
@@ -1365,10 +1377,9 @@ class OfficialBot:
             return
         c = ctx or {}
         ctx = c
-        # 收到时刻记两种时钟：monotonic 算耗时不受系统时间调整影响，
-        # wall 用于随回复一起显示给用户看的收到 / 回复时间戳。
+        # 收到时刻只记 monotonic：响应时间统一按秒算，不受系统时间调整影响，
+        # 服务端流程日志与用户端消息显示同一个单位，便于逐条对照。
         c.setdefault("recv_monotonic", time.monotonic())
-        c.setdefault("recv_wall", time.time())
         # 自检只是「一条真实样本」：打标只用于日志区分，不产生新消息，
         # 所以不会递归触发自己、也不会刷屏。
         tag = ""
@@ -1471,13 +1482,14 @@ class OfficialBot:
             return
         c = ctx or {}
         recv_monotonic = float(c.get("recv_monotonic") or time.monotonic())
-        recv_wall = float(c.get("recv_wall") or time.time())
         elapsed, latency_note = build_reply_latency(
-            recv_monotonic, recv_wall, time.monotonic(), time.time())
+            recv_monotonic, time.monotonic())
+        client_elapsed = elapsed
         # 只有网关事件登记过收到时刻才回显耗时；测试 / 内部直接调用没这字段，
-        # 不凭空造时间戳，也不改变它们既有的回复内容。
+        # 不凭空造秒数，也不改变它们既有的回复内容。
         if "recv_monotonic" not in c:
             latency_note = ""
+            client_elapsed = None
         # 扣掉文本发送预留，剩下的才是卡片图上传能用的预算。
         upload_budget = REPLY_SLA_SECONDS - elapsed - REPLY_TEXT_RESERVE_SECONDS
         flog("开始回复 已耗时 %.2fs 上传预算 %.2fs" % (elapsed, upload_budget))
@@ -1584,12 +1596,14 @@ class OfficialBot:
             no_budget = str(info_md).startswith(qq_markdown.NO_BUDGET)
             if not ok_md and _can_retry() and not no_image:
                 flog(f"markdown 首选通道失败({info_md})，换另一条消息通道重试")
-                # 重试按「收到时刻」重算剩余预算，不能又给一轮完整预算。
+                # 重试按「收到时刻」重算剩余预算，不能又给一轮完整预算；
+                # 注记同步重算，用户端秒数才对得上这一次实际发出的时刻。
                 retry_budget = max(
                     0.0, REPLY_SLA_SECONDS - REPLY_TEXT_RESERVE_SECONDS
                     - (time.monotonic() - recv_monotonic))
-                _, latency_note = build_reply_latency(
-                    recv_monotonic, recv_wall, time.monotonic(), time.time())
+                if "recv_monotonic" in c:
+                    client_elapsed, latency_note = build_reply_latency(
+                        recv_monotonic, time.monotonic())
                 ok_md, info_md, md_mode = qq_markdown.send_reply(
                     token, self.appid, self.api_base, kind, target_id, reply,
                     msg_id=mid_fallback, pngs=pngs, tail=tail, post=_api_post,
@@ -1599,7 +1613,8 @@ class OfficialBot:
                 print(f"[official] 已回复 Markdown（{md_mode}）{kind} {target_id}",
                       file=sys.stderr)
                 flog(f"发送 Markdown 成功: {kind} {target_id} 模式={md_mode}")
-                log_reply_latency(recv_monotonic, "Markdown(%s)" % md_mode)
+                log_reply_latency(recv_monotonic, "Markdown(%s)" % md_mode,
+                                  client_elapsed)
                 trace_chain("已发送", "%s方式=Markdown(msg_type=2,%s) 目标=%s %s 模式=%s"
                             % (trace_tag, built.get("mode", md_mode), kind,
                                target_id, md_mode),
@@ -1617,19 +1632,28 @@ class OfficialBot:
                 return
 
         # ② 默认并进【同一条】图文混排消息（msg_type=7 + content）
-        mix_tail = tail if (pngs and tail and mixed_message_enabled()) else None
+        # 富媒体回退通道也要带响应时间：混排 content 末尾追加，纯图则让 content
+        # 至少带这一行，保证「指令式 / @ 指令」每条回复用户端都看得到秒数。
+        mix_tail = None
+        if pngs and mixed_message_enabled() and (tail or latency_note):
+            mix_tail = (tail + latency_note) if tail else latency_note.strip()
         img_result = _send_images(pngs, content=mix_tail) if pngs else None
         sent_img = bool(img_result)
         mixed = bool(getattr(img_result, "mixed", False))
         if sent_img:
-            way = "单条图文混排（含 /w 指令）" if mixed else "纯图"
+            way = ("单条图文混排（含 /w 指令）" if (mixed and tail)
+                   else "单条图文混排" if mixed else "纯图")
             print(f"[official] 已回复图片 {kind} {target_id}"
                   f"（{len(pngs)} 张，{way}）", file=sys.stderr)
             flog(f"发送图片成功: {kind} {target_id} 张数={len(pngs)} {way}")
-            log_reply_latency(recv_monotonic, "富媒体(msg_type=7)")
-            if tail and not mixed:
-                # 混排被关掉 / 不被服务端支持：单独补一条文本，/w 指令不能丢
-                ok2, info2 = _send_text(tail)
+            log_reply_latency(recv_monotonic, "富媒体(msg_type=7)",
+                              client_elapsed)
+            if (tail or latency_note) and not mixed:
+                # 混排被关掉 / 不被服务端支持：单独补一条文本，/w 指令不能丢，
+                # 响应时间也并进这一条里发，不额外多一条消息。
+                text_tail = ((tail + latency_note) if tail
+                             else latency_note.strip())
+                ok2, info2 = _send_text(text_tail)
                 if ok2:
                     flog(f"图片后 /w 字符串补发成功: {kind} {target_id}")
                 else:
@@ -1654,7 +1678,8 @@ class OfficialBot:
         else:
             print(f"[official] 已回复 {kind} {target_id}", file=sys.stderr)
             flog(f"发送成功: {kind} {target_id}")
-            log_reply_latency(recv_monotonic, "文本(msg_type=0)")
+            log_reply_latency(recv_monotonic, "文本(msg_type=0)",
+                              client_elapsed)
             trace_chain("已发送", "%s方式=文本(msg_type=0) 目标=%s %s"
                         % (trace_tag, kind, target_id), raw=text_out)
 
