@@ -236,6 +236,37 @@ def flog(msg, now=None):
         pass
 
 
+def build_reply_latency(recv_monotonic, recv_wall, now_monotonic, now_wall):
+    """动作：算本次回复已耗时，并生成随回复一起发出的时间戳说明。
+
+    参数：
+      recv_monotonic：收到消息时的 time.monotonic()
+      recv_wall：收到消息时的 time.time()
+      now_monotonic：调用时刻的 time.monotonic()
+      now_wall：调用时刻的 time.time()
+    返回：(已耗时秒, 说明文本)；时钟回拨时耗时按 0 处理。
+    副作用：无，纯计算，便于测试。
+    """
+    elapsed = max(0.0, float(now_monotonic) - float(recv_monotonic))
+    recv_text = time.strftime("%H:%M:%S", time.localtime(float(recv_wall)))
+    now_text = time.strftime("%H:%M:%S", time.localtime(float(now_wall)))
+    note = "\n\n⏱ 收到 %s → 回复 %s（%.1fs）" % (recv_text, now_text, elapsed)
+    return elapsed, note
+
+
+def log_reply_latency(recv_monotonic, way):
+    """动作：把「收到 → 送达」的真实耗时追加一条流程日志。
+
+    参数：
+      recv_monotonic：收到消息时的 time.monotonic()
+      way：实际送达的通道名，写进日志便于区分图片 / 文本
+    返回：无。
+    副作用：向流程日志追加一行；写日志失败由 flog 自己吞掉。
+    """
+    elapsed = max(0.0, time.monotonic() - float(recv_monotonic))
+    flog("响应耗时 %.2fs 收到→%s" % (elapsed, way))
+
+
 # ---------------- 消息链路记录（主链三层 + 网关辅助层） ----------------
 # 独立于 bot_flow.log 的链路记录：手机熄屏冻结 / 进程被结束时，要能看出
 # 「到底卡在哪一层」。故每条单独开写、立刻 flush + fsync，不进 logging 缓冲。
@@ -288,6 +319,12 @@ GATEWAY_HEARTBEAT_GRACE = 8.0     # 间隔 + 8s 仍没发出 op1 = 心跳链断�
 # 空闲超时本身就是一次心跳时机，由读循环亲自补发，彻底不依赖 Timer 线程。
 GATEWAY_IDLE_FACTOR = 0.4      # socket 读超时 = 心跳间隔 × 该值（比心跳来得早）
 GATEWAY_HB_MIN_GAP = 0.75      # 距上次心跳不足「间隔 × 该值」就不重复补发
+# 正常指令「收到事件 → 回复送达」的目标上限（秒）。卡片图走官方素材上传，
+# 三步 HTTP 在网络差时能拖到 45s 以上；预算耗尽就跳过传图、直发完整文本，
+# 保证用户先在时限内拿到内容。用户 2026-11-12 要求 17 秒。
+REPLY_SLA_SECONDS = 17.0
+# 留给最后一次文本发送的时间（秒）：剩余预算不足它就不再尝试上传图片。
+REPLY_TEXT_RESERVE_SECONDS = 4.0
 
 
 def gateway_is_stale(last_frame_at, last_ack_at, now, interval, factor):
@@ -1327,6 +1364,11 @@ class OfficialBot:
         if not target_id:
             return
         c = ctx or {}
+        ctx = c
+        # 收到时刻记两种时钟：monotonic 算耗时不受系统时间调整影响，
+        # wall 用于随回复一起显示给用户看的收到 / 回复时间戳。
+        c.setdefault("recv_monotonic", time.monotonic())
+        c.setdefault("recv_wall", time.time())
         # 自检只是「一条真实样本」：打标只用于日志区分，不产生新消息，
         # 所以不会递归触发自己、也不会刷屏。
         tag = ""
@@ -1427,6 +1469,18 @@ class OfficialBot:
     def _do_reply(self, token, kind, target_id, text, ctx, msg_id):
         if not target_id:
             return
+        c = ctx or {}
+        recv_monotonic = float(c.get("recv_monotonic") or time.monotonic())
+        recv_wall = float(c.get("recv_wall") or time.time())
+        elapsed, latency_note = build_reply_latency(
+            recv_monotonic, recv_wall, time.monotonic(), time.time())
+        # 只有网关事件登记过收到时刻才回显耗时；测试 / 内部直接调用没这字段，
+        # 不凭空造时间戳，也不改变它们既有的回复内容。
+        if "recv_monotonic" not in c:
+            latency_note = ""
+        # 扣掉文本发送预留，剩下的才是卡片图上传能用的预算。
+        upload_budget = REPLY_SLA_SECONDS - elapsed - REPLY_TEXT_RESERVE_SECONDS
+        flog("开始回复 已耗时 %.2fs 上传预算 %.2fs" % (elapsed, upload_budget))
         trace_tag = ""
         try:
             q = qq_common.strip_query_prefix(text) or text
@@ -1492,6 +1546,9 @@ class OfficialBot:
 
         # 卡片 PNG + 可复制的 /w 指令字符串
         pngs = list(getattr(reply, "pngs", None) or [])
+        if upload_budget <= 0:
+            flog("回复预算已耗尽，跳过卡片图上传，直发完整文本")
+            pngs = []
         tail = str(getattr(reply, "tail", "") or "").strip()
         # 这条消息 @ 了机器人 → 回复也 @ 回去（与 dxx  指令同一套处理，只多这一行）
         at_tag = reply_at_tag(ctx, kind)
@@ -1508,7 +1565,8 @@ class OfficialBot:
         # ① 默认 Markdown 消息（msg_type=2）：图片 + 图下两条 /w（图里已有正文，不重复）
         #    config.txt: WM_QQ_MARKDOWN = native；设为 0 可关。
         #    发送失败自动回退下面的富媒体图文混排 / 纯文本。
-        if qq_markdown is not None and qq_markdown.enabled():
+        if (qq_markdown is not None and qq_markdown.enabled()
+                and upload_budget > 0):
             # 捕获组装完成、尚未交给客户端渲染的 markdown 原文，供「已发送」层落盘
             built = {}
 
@@ -1519,28 +1577,42 @@ class OfficialBot:
             ok_md, info_md, md_mode = qq_markdown.send_reply(
                 token, self.appid, self.api_base, kind, target_id, reply,
                 msg_id=mid_try, pngs=pngs, tail=tail, post=_api_post,
-                at_tag=at_tag, on_built=_capture_mk)
+                at_tag=at_tag, on_built=_capture_mk,
+                latency_note=latency_note, budget_seconds=upload_budget)
             # 图片没上传成功时换 msg_id 重试毫无意义（还是没图），直接回退发图通道
             no_image = str(info_md).startswith(qq_markdown.NO_IMAGE)
+            no_budget = str(info_md).startswith(qq_markdown.NO_BUDGET)
             if not ok_md and _can_retry() and not no_image:
                 flog(f"markdown 首选通道失败({info_md})，换另一条消息通道重试")
+                # 重试按「收到时刻」重算剩余预算，不能又给一轮完整预算。
+                retry_budget = max(
+                    0.0, REPLY_SLA_SECONDS - REPLY_TEXT_RESERVE_SECONDS
+                    - (time.monotonic() - recv_monotonic))
+                _, latency_note = build_reply_latency(
+                    recv_monotonic, recv_wall, time.monotonic(), time.time())
                 ok_md, info_md, md_mode = qq_markdown.send_reply(
                     token, self.appid, self.api_base, kind, target_id, reply,
                     msg_id=mid_fallback, pngs=pngs, tail=tail, post=_api_post,
-                    at_tag=at_tag, on_built=_capture_mk)
+                    at_tag=at_tag, on_built=_capture_mk,
+                    latency_note=latency_note, budget_seconds=retry_budget)
             if ok_md:
                 print(f"[official] 已回复 Markdown（{md_mode}）{kind} {target_id}",
                       file=sys.stderr)
                 flog(f"发送 Markdown 成功: {kind} {target_id} 模式={md_mode}")
+                log_reply_latency(recv_monotonic, "Markdown(%s)" % md_mode)
                 trace_chain("已发送", "%s方式=Markdown(msg_type=2,%s) 目标=%s %s 模式=%s"
                             % (trace_tag, built.get("mode", md_mode), kind,
                                target_id, md_mode),
                             raw=_mk_raw(built.get("md", {})))
                 return
             flog(f"Markdown 发送失败({info_md})，回退富媒体/文本通道")
+            # 上传预算用尽就别再走富媒体（又一轮三步 HTTP），直接发完整文本。
+            if no_budget:
+                pngs = []
+                flog("回复预算用尽，跳过富媒体上传，直发完整文本")
             # 没图属于「通道拿不到素材」，不是业务发送失败：即便调试时关了
             # WM_QQ_MD_FALLBACK，也要让富媒体把卡片图发出去。
-            if not qq_markdown.fallback_enabled() and not no_image:
+            if not qq_markdown.fallback_enabled() and not no_image and not no_budget:
                 flog(f"⚠️ 回复未送达（Markdown 失败且已关闭回退）: {kind} {target_id} msg_id={msg_id}")
                 return
 
@@ -1554,6 +1626,7 @@ class OfficialBot:
             print(f"[official] 已回复图片 {kind} {target_id}"
                   f"（{len(pngs)} 张，{way}）", file=sys.stderr)
             flog(f"发送图片成功: {kind} {target_id} 张数={len(pngs)} {way}")
+            log_reply_latency(recv_monotonic, "富媒体(msg_type=7)")
             if tail and not mixed:
                 # 混排被关掉 / 不被服务端支持：单独补一条文本，/w 指令不能丢
                 ok2, info2 = _send_text(tail)
@@ -1568,7 +1641,7 @@ class OfficialBot:
                         raw=mix_tail if mix_tail is not None else "(纯图，无文字)")
             return
         # 图片没发成：退回完整文本；tail（/w 指令）并回正文一起发，不能丢
-        text_out = str(reply)
+        text_out = str(reply) + latency_note
         if tail:
             text_out = (text_out + "\n\n" + tail) if text_out.strip() else tail
         flog(f"handler 返回回复（前80字）: {text_out[:80]!r}")
@@ -1581,6 +1654,7 @@ class OfficialBot:
         else:
             print(f"[official] 已回复 {kind} {target_id}", file=sys.stderr)
             flog(f"发送成功: {kind} {target_id}")
+            log_reply_latency(recv_monotonic, "文本(msg_type=0)")
             trace_chain("已发送", "%s方式=文本(msg_type=0) 目标=%s %s"
                         % (trace_tag, kind, target_id), raw=text_out)
 

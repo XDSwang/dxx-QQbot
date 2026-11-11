@@ -72,6 +72,8 @@ _AUTO = {"auto", "2"}
 # 卡片图没拿到引用时，宁可不发 Markdown 也不能让用户看到「无图纯文字」：
 # 上层看到这个前缀就跳过 msg_id 重试，直接回退富媒体图片通道。
 NO_IMAGE = "NO_IMAGE"
+# 回复时限内没拿到图片引用：上层直接跳过富媒体上传、改发完整文本，不再重试。
+NO_BUDGET = "NO_BUDGET"
 
 _SRC_RE = re.compile(r"来源[：:]\s*(https?://\S+)")
 _WHISPER_RE = re.compile(r"^\s*(英文|中文)[：:]\s*/w\s", re.I)
@@ -331,10 +333,14 @@ def _prune_cache(cache, token, appid, api_base):
             cache[key] = item
 
 
-def upload_media_image(png, token, appid, api_base, file_name="card.png"):
+def upload_media_image(png, token, appid, api_base, file_name="card.png",
+                       deadline=None):
     """本地 PNG → 官方素材 qqbot-media:// 引用；任何失败返回空串。
 
     按 SHA1 缓存：同一张卡片不重复上传；缓存超限自动删最旧素材释放 100 张配额。
+    deadline：回复截止时刻（time.monotonic()），为 None 时沿用各步缺省超时；
+    非 None 时每一步按剩余预算裁剪超时，预算耗尽立即返回空串。
+    副作用：最多三次 HTTPS 请求（prepare / PUT / complete）并改写素材缓存文件。
     """
     if not png:
         return ""
@@ -346,15 +352,27 @@ def upload_media_image(png, token, appid, api_base, file_name="card.png"):
         _cache_save(cache)
         return hit["url"]
 
+    def _step_timeout(default_timeout):
+        """动作：按回复截止时刻裁剪单次 HTTP 超时，预算耗尽返回 None。"""
+        if deadline is None:
+            return default_timeout
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return None
+        return max(0.5, min(float(default_timeout), left))
+
     md5 = hashlib.md5(png).hexdigest()
     sha1 = digest
+    prep_timeout = _step_timeout(15)
+    if prep_timeout is None:
+        return ""
     ok, prep = _api(token, appid, api_base, "/v2/media-images/prepare", {
         "file_name": file_name,
         "file_size": len(png),
         "content_type": "image/png",
         "md5": md5,
         "sha1": sha1,
-    }, timeout=15)
+    }, timeout=prep_timeout)
     if not ok or not isinstance(prep, dict):
         return ""
     upload_id = prep.get("upload_id")
@@ -362,14 +380,20 @@ def upload_media_image(png, token, appid, api_base, file_name="card.png"):
     if not upload_id or not presigned:
         return ""
 
+    put_timeout = _step_timeout(25)
+    if put_timeout is None:
+        return ""
     ok, _ = _request("PUT", presigned, data=png,
-                     content_type="image/png", timeout=25)
+                     content_type="image/png", timeout=put_timeout)
     if not ok:
         return ""
 
+    done_timeout = _step_timeout(15)
+    if done_timeout is None:
+        return ""
     ok, done = _api(token, appid, api_base, "/v2/media-images/complete", {
         "upload_id": upload_id, "md5": md5,
-    }, timeout=15)
+    }, timeout=done_timeout)
     if not ok or not isinstance(done, dict):
         return ""
     url = str(done.get("url") or "")
@@ -518,13 +542,18 @@ def upload_png(png, endpoint=None, timeout=12):
     return ""
 
 
-def resolve_image_url(pngs, token=None, appid=None, api_base=None):
+def resolve_image_url(pngs, token=None, appid=None, api_base=None,
+                      deadline=None):
     """图片地址优先级：覆盖式固定公网图 > 静态 URL > 官方素材 > 自备图床 > 无图。
 
     固定公网 URL 是首选：跟 HTML 邮件的托管图片一样，客户端直接按图片标签解析，
     只占一个存储对象、不依赖平台素材配额。官方素材 qqbot-media:// 退为兜底。
+    deadline：回复截止时刻，已过期就直接返回空串，不再尝试任何上传通道。
+    副作用：可能发起图片上传请求并改写素材缓存文件。
     """
     if not pngs:
+        return ""
+    if deadline is not None and time.monotonic() >= deadline:
         return ""
     png = pngs[0]
     if overwrite_configured():
@@ -535,7 +564,8 @@ def resolve_image_url(pngs, token=None, appid=None, api_base=None):
     if static:
         return bust_url(static, png)
     if token and api_base:
-        url = upload_media_image(png, token, appid, api_base)
+        url = upload_media_image(png, token, appid, api_base,
+                                 deadline=deadline)
         if url:
             return url
     if upload_endpoint():
@@ -594,13 +624,15 @@ def _esc(s):
 
 
 def build_native(title, body, whisper, source="", image="", size="#618px #900px",
-                 at_tag=""):
+                 at_tag="", latency_note=""):
     """有图 = 卡片图 + 图下两条 /w；图里已有全文，不再重复任何正文。
 
     没图（纯文字回退）才输出完整标题 + 正文 + /w + 来源链接。
     at_tag：官方 @ 用户标签（`<qqbot-at-user id="member_openid" />`），只在
     「这条消息 @ 了机器人」时由上层传入，放在消息最前面 —— @ 了我，就 @ 回去。
     模板 markdown 的变量是纯文本，塞不进标签，因此只在原生模式下生效。
+    latency_note：本次「收到 → 回复」耗时说明，追加在消息末尾、不进卡片图，
+    避免每次耗时不同导致 PNG 内容变化、素材缓存永远命中不了。
     """
     tail_md = "\n\n" + whisper.strip() if whisper else ""
     head_at = (at_tag.strip() + "\n") if at_tag and at_tag.strip() else ""
@@ -608,7 +640,7 @@ def build_native(title, body, whisper, source="", image="", size="#618px #900px"
     if image:
         # 卡片图自带标题 / 统计 / 排序 / 订单 / 来源，文字部分只保留可复制指令。
         # 多一个字都会跟图里的内容重复 —— 这是用户看真机截图后的明确要求。
-        return head_at + f"![img {size}]({image})" + tail_md
+        return head_at + f"![img {size}]({image})" + tail_md + latency_note
 
     head = ["# " + _esc(title), ""]
     for ln in body:
@@ -620,7 +652,7 @@ def build_native(title, body, whisper, source="", image="", size="#618px #900px"
     budget = max(120, max_chars() - len(tail_md) - len(link_md) - 2)
     if len(text) > budget:
         text = text[:budget] + "\n…（内容过长已截断，发「文字 + 指令」看全文）"
-    return head_at + text + tail_md + link_md
+    return head_at + text + tail_md + link_md + latency_note
 
 
 def build_template(title, body, whisper, source="", image=""):
@@ -667,21 +699,29 @@ def build_template(title, body, whisper, source="", image=""):
 
 
 def build_markdown(reply, pngs=None, tail=None, image=None,
-                   token=None, appid=None, api_base=None, at_tag=""):
+                   token=None, appid=None, api_base=None, at_tag="",
+                   latency_note="", deadline=None):
     """构造请求体的 markdown 对象，返回 (mode, obj, size)。
 
     at_tag：@ 用户标签，只有原生 markdown 能带；模板模式忽略（变量是纯文本）。
+    latency_note：随消息一起发出的耗时说明。
+    deadline：回复截止时刻，传给图片上传做超时裁剪。
+    副作用：image 为 None 时可能发起图片上传请求。
     """
     m = resolved_mode()
     if m == "off":
         return "off", {}, ""
     title, body, whisper, source = split_reply(reply, tail)
     if image is None:
-        image = resolve_image_url(pngs, token, appid, api_base)
+        image = resolve_image_url(pngs, token, appid, api_base,
+                                  deadline=deadline)
     size = image_markup_size(pngs[0]) if pngs else "#618px #900px"
     if m == "native":
         return m, {"content": build_native(title, body, whisper, source,
-                                           image, size, at_tag=at_tag)}, size
+                                           image, size, at_tag=at_tag,
+                                           latency_note=latency_note)}, size
+    if latency_note:
+        whisper = (whisper + latency_note) if whisper else latency_note.lstrip()
     return m, {"custom_template_id": template_id(),
                "params": build_template(title, body, whisper, source, image)}, size
 
@@ -704,7 +744,7 @@ def send(token, appid, api_base, kind, target_id, markdown_obj,
 
 def send_reply(token, appid, api_base, kind, target_id, reply,
                msg_id=None, pngs=None, tail=None, post=None, at_tag="",
-               on_built=None):
+               on_built=None, latency_note="", budget_seconds=None):
     """一步到位：把 handler 回复尝试发成 markdown 消息。
 
     返回 (ok, info, mode)。图片的二进制上传在这里完成（走官方素材管理）。
@@ -712,30 +752,46 @@ def send_reply(token, appid, api_base, kind, target_id, reply,
     on_built：可选回调 (mode, markdown_obj)，在组装完成、发送给客户端之前调用，
     让上层拿到【代码层原样、未被渲染】的 mk 原文做链路日志；回调异常不影响发送。
     失败由上层回退，不吞异常、不阻塞主通道。
+    latency_note：随消息一起发出的「收到 → 回复」耗时说明。
+    budget_seconds：本次回复剩余预算（秒），换算成截止时刻传给上传与发送，
+    预算耗尽返回 NO_BUDGET 前缀，让上层跳过富媒体、直发完整文本。
+    副作用：最多三次上传请求 + 一次发消息请求。
     """
     m = resolved_mode()
     if m == "off":
         return False, "markdown 未开启", "off"
+    deadline = (None if budget_seconds is None
+                else time.monotonic() + max(0.0, float(budget_seconds)))
     try:
         # 有卡片图就必须拿到图片引用。否则即便 /messages 发送成功，
         # 用户看到的也只是没有红/蓝/灰的一堆纯文字（这正是要避免的回退形态），
         # 所以直接判失败，把机会让给富媒体图片通道。
         image = None
         if pngs:
-            image = resolve_image_url(pngs, token, appid, api_base)
+            image = resolve_image_url(pngs, token, appid, api_base,
+                                      deadline=deadline)
             if not image:
+                if deadline is not None and time.monotonic() >= deadline:
+                    return False, NO_BUDGET + ": 卡片上传超时", m
                 return False, (NO_IMAGE + ": 卡片图未取到素材引用，"
                                "回退富媒体图片通道"), m
         m, md, _ = build_markdown(reply, pngs=pngs, tail=tail, image=image,
                                   token=token, appid=appid, api_base=api_base,
-                                  at_tag=at_tag)
+                                  at_tag=at_tag, latency_note=latency_note,
+                                  deadline=deadline)
         if on_built is not None:
             try:
                 on_built(m, md)
             except Exception:
                 pass
+        send_timeout = 15
+        if deadline is not None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False, NO_BUDGET + ": 组装后预算用尽", m
+            send_timeout = max(1.0, min(15.0, left))
         ok, info = send(token, appid, api_base, kind, target_id, md,
-                        msg_id=msg_id, post=post)
+                        msg_id=msg_id, post=post, timeout=send_timeout)
         return bool(ok), info, m
     except Exception as e:
         return False, str(e), m
