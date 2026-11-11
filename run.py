@@ -553,7 +553,8 @@ def _code_push(cfg, label, sha, branch, target):
     副作用：向码云远端 push 本地 HEAD；工作区有未提交改动时**不**上推。
     前置：调用方已确认本地领先（远端是本地祖先）。
     """
-    dirty, _, _ = _git(["status", "--porcelain"])
+    # _git 返回 (返回码, stdout, stderr)：脏检查要的是 stdout，别把返回码(int)当文本切
+    _, dirty, _ = _git(["status", "--porcelain"])
     if dirty.strip():
         updater.flog("[%s] 工作区有未提交改动，暂不自动上推（先本地提交再上推）" % label)
         return True, "本地领先码云，但工作区有未提交改动，暂不自动上推（%s）" % label
