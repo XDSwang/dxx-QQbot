@@ -340,6 +340,9 @@ GATEWAY_HB_MIN_GAP = 0.75      # 距上次心跳不足「间隔 × 该值」就�
 REPLY_SLA_SECONDS = 17.0
 # 留给最后一次文本发送的时间（秒）：剩余预算不足它就不再尝试上传图片。
 REPLY_TEXT_RESERVE_SECONDS = 4.0
+# 用户 2026-11-12 要求：断线补发只有 12 秒内还有意义，超时的旧消息不回。
+# 同一闸门管两处：断线多久内才尝试 op6 Resume、补发回来的事件年龄上限。
+REPLY_RESUME_MAX_SECONDS = 12.0
 
 
 def gateway_is_stale(last_frame_at, last_ack_at, now, interval, factor):
@@ -360,6 +363,77 @@ def heartbeat_overdue(last_hb_at, now, interval, grace=GATEWAY_HEARTBEAT_GRACE):
     """
     return float(last_hb_at) > 0 \
         and (now - float(last_hb_at)) > float(interval) + float(grace)
+
+
+def event_age_seconds(timestamp_text, now_wall):
+    """动作：算一条网关事件从产生到现在过了多少秒。
+
+    参数：
+      timestamp_text：事件 d.timestamp，ISO8601 字符串或秒 / 毫秒 epoch 数字
+      now_wall：当前 time.time()
+    返回：年龄秒数（float，时钟回拨按 0 算）；时间戳缺失或无法解析时返回 None。
+    副作用：无，纯计算，便于测试。
+    """
+    if timestamp_text is None or str(timestamp_text).strip() == "":
+        return None
+    try:
+        text = str(timestamp_text).strip()
+        if text.replace(".", "", 1).isdigit():
+            value = float(text)
+            if value > 1e11:          # 毫秒级 epoch
+                value /= 1000.0
+            return max(0.0, float(now_wall) - value)
+        parsed = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return max(0.0, float(now_wall) - parsed.timestamp())
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def replay_is_stale(age_seconds, max_age=REPLY_RESUME_MAX_SECONDS):
+    """动作：判断补发事件是否已经过了用户还愿意等的时限。
+
+    参数：
+      age_seconds：event_age_seconds 的结果，None 表示时间未知
+      max_age：允许的最大年龄（秒），缺省用 REPLY_RESUME_MAX_SECONDS
+    返回：bool；时间未知时返回 False，宁可回复也不误杀。
+    副作用：无，纯判断，便于测试。
+    """
+    if age_seconds is None:
+        return False
+    return float(age_seconds) > float(max_age)
+
+
+def can_resume(session_id, seq, ended_at, now_wall,
+               window=REPLY_RESUME_MAX_SECONDS):
+    """动作：判断本次重连能否用 op6 Resume 补发断线期间的事件。
+
+    参数：
+      session_id：上次 READY 下发的会话 ID，空串表示没建立过会话
+      seq：上次已处理事件的最新序列号 s，None 表示还没有事件
+      ended_at：上次会话结束的 time.time()，0 表示没有上一会话
+      now_wall：当前 time.time()
+      window：允许的断线时长上限（秒）
+    返回：bool；会话信息齐全且断线未超窗口才为 True。
+    副作用：无，纯判断，便于测试。
+    """
+    if not session_id or seq is None or not ended_at:
+        return False
+    gap = float(now_wall) - float(ended_at)
+    return 0.0 <= gap <= float(window)
+
+
+def build_resume_payload(token, session_id, seq):
+    """动作：构造 op6 Resume 的 payload，只构造不发送。
+
+    参数：
+      token：当前 access_token（不带 QQBot 前缀）
+      session_id：上次 READY 的会话 ID
+      seq：上次已处理事件的最新 s
+    返回：可直接 json.dumps 的 dict。
+    副作用：无，纯构造，便于测试。
+    """
+    return {"op": 6, "d": {"token": "QQBot %s" % token,
+                           "session_id": str(session_id), "seq": seq}}
 
 
 def session_expired(started_at, now, max_seconds):
@@ -744,6 +818,10 @@ class OfficialBot:
         self.token_mgr = TokenManager(appid, secret, api_base)
         self._stop = threading.Event()
         self._seq = None
+        # 断线补发状态：READY 存会话 ID、会话结束记时刻，_resuming 标记补发阶段。
+        self._session_id = ""
+        self._session_ended_at = 0.0
+        self._resuming = False
         self._hb_timer = None
         # 网关会话健康状态（读循环单线程写、心跳线程只读；浮点赋值本身原子）
         self._hb_generation = 0       # 心跳链代次：重连后旧链按代次自行退出
@@ -986,6 +1064,8 @@ class OfficialBot:
                 conn.close()
             except Exception:
                 pass
+            # 记下断线时刻：重连时据此判断还在不在 12 秒补发窗口内。
+            self._session_ended_at = time.time()
             trace_chain("连接", "会话结束，准备重连")
 
     def _fetch_self(self, token):
@@ -1062,13 +1142,13 @@ class OfficialBot:
             flog(f"收到帧 op={op} t={pkt.get('t')}")
             if op == 10:    # Hello：启动心跳 + 发送 Identify
                 interval = pkt.get("d", {}).get("heartbeat_interval", 45000) / 1000.0
-                flog(f"Hello：心跳间隔 {interval}s，开始心跳并 Identify")
+                flog(f"Hello：心跳间隔 {interval}s，开始心跳并登录（Resume/Identify）")
                 self._start_heartbeat(conn, interval)
                 self._apply_idle_timeout(conn, interval)
                 # 任意帧（含服务端的 WebSocket ping / pong）到达都校验一次心跳：
                 # 服务端用 ping 保活时读超时永不触发，不挂这个钩子就一条 op1 都发不出。
                 conn.heartbeat_hook = lambda: self._idle_heartbeat(conn)
-                self._identify(conn, token)
+                self._login(conn, token)
             elif op == 11:  # Heartbeat ACK
                 self._last_ack_at = now
                 flog("心跳 ACK（op11）已确认")
@@ -1090,9 +1170,12 @@ class OfficialBot:
                 print("[official] 收到 op7 重连指令", file=sys.stderr)
                 flog("收到 op7 重连指令，断开等待外层重连")
                 return
-            elif op == 9:   # Invalid Session
+            elif op == 9:   # Invalid Session：Resume 失效，清会话状态回退 Identify
+                self._session_id = ""
+                self._seq = None
+                self._resuming = False
                 print("[official] op9 invalid session", file=sys.stderr)
-                flog("收到 op9 invalid session")
+                flog("收到 op9 invalid session，已清会话状态，下次重连回退 Identify")
                 return
             elif op == 0:   # Dispatch 事件
                 self._seq = pkt.get("s")
@@ -1101,9 +1184,26 @@ class OfficialBot:
                     trace_chain("连接", "网关 %s：会话已就绪，开始接收群消息"
                                 % pkt.get("t"))
                     d0 = pkt.get("d")
-                    u0 = d0.get("user") if isinstance(d0, dict) else None
-                    if isinstance(u0, dict) and u0.get("id") and not self.bot_openid:
-                        self.bot_openid = str(u0["id"]).strip()
+                    if isinstance(d0, dict):
+                        sid = str(d0.get("session_id") or "").strip()
+                        if sid:
+                            self._session_id = sid
+                            flog("记录会话 session_id（供断线 Resume 补发）")
+                        u0 = d0.get("user")
+                        if isinstance(u0, dict) and u0.get("id") and not self.bot_openid:
+                            self.bot_openid = str(u0["id"]).strip()
+                    if pkt.get("t") == "RESUMED":
+                        self._resuming = False
+                        flog("断线遗漏事件补发完成（RESUMED）")
+                    self._on_event(conn, pkt, token)
+                    continue
+                # 补发阶段：超过 12 秒的旧消息用户早走了，只记日志、不回复。
+                # 正常在线的消息不走这道闸，17 秒 SLA 不受影响。
+                if self._resuming and self._replay_expired(pkt):
+                    continue
+                if self._resuming:
+                    flog("补发事件 t=%s seq=%s（进入回复分发）"
+                         % (pkt.get("t"), self._seq))
                 self._on_event(conn, pkt, token)
 
     def _start_heartbeat(self, conn, interval):
@@ -1228,6 +1328,56 @@ class OfficialBot:
         except Exception as e:
             flog(f"空闲心跳发送失败: {e}")
             return False
+
+    def _login(self, conn, token):
+        """组合：调度 can_resume → build_resume_payload / _identify 完成本次登录。
+
+        参数：
+          conn：当前网关连接
+          token：当前 access_token
+        返回：无。
+        副作用：向网关发 op6 或 op2；清 / 置会话与补发状态；写流程日志与链路日志。
+        前置：已收到 op10 Hello 并设好心跳。
+        """
+        now_wall = time.time()
+        if can_resume(self._session_id, self._seq, self._session_ended_at,
+                      now_wall, REPLY_RESUME_MAX_SECONDS):
+            self._resuming = True
+            payload = build_resume_payload(token, self._session_id, self._seq)
+            conn.send_text(json.dumps(payload, ensure_ascii=False))
+            gap = max(0.0, now_wall - self._session_ended_at)
+            flog("已发送 Resume(op6) seq=%s 断线 %.1fs，等待补发遗漏事件"
+                 % (self._seq, gap))
+            trace_chain("连接", "断线 %.1fs，改用 Resume 补发遗漏事件" % gap)
+            return
+        if self._session_id or self._session_ended_at:
+            gap = max(0.0, now_wall - self._session_ended_at)
+            flog("断线 %.1fs 超出 %.0fs 补发窗口，回退全新 Identify"
+                 % (gap, REPLY_RESUME_MAX_SECONDS))
+        self._resuming = False
+        self._session_id = ""
+        self._seq = None
+        self._identify(conn, token)
+
+    def _replay_expired(self, pkt):
+        """动作：补发阶段的事件是否已超时不该回复。
+
+        参数：pkt：网关 dispatch 包（dict）
+        返回：bool，True 表示超时、调用方应跳过回复。
+        副作用：超时时写一条流程日志与链路日志，不改事件包。
+        前置：只在 self._resuming 为真时调用；正常在线消息不受 12 秒闸门影响。
+        """
+        d = pkt.get("d")
+        if not isinstance(d, dict):
+            return False
+        age = event_age_seconds(d.get("timestamp"), time.time())
+        if not replay_is_stale(age, REPLY_RESUME_MAX_SECONDS):
+            return False
+        flog("补发事件已超时 %.1fs（上限 %.0fs），不回复 t=%s"
+             % (age, REPLY_RESUME_MAX_SECONDS, pkt.get("t")))
+        trace_chain("收到", "补发事件超时 %.1fs 丢弃 t=%s"
+                    % (age, pkt.get("t")))
+        return True
 
     def _identify(self, conn, token):
         payload = {

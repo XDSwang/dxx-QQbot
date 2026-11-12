@@ -1170,5 +1170,153 @@ class TestReplyLatencySeconds(unittest.TestCase):
         self.assertIn('"op": 1', sent[0])
 
 
+class TestGatewayResume(unittest.TestCase):
+    """断线补发：12 秒时效闸门、op6 Resume、超时旧消息不回。"""
+
+    def _bot(self):
+        return qq_official.OfficialBot("app", "sec", lambda t, c: None)
+
+    def test_age_from_iso_timestamp(self):
+        now = time.time()
+        text = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now - 5))
+        self.assertAlmostEqual(
+            qq_official.event_age_seconds(text, now), 5.0, delta=1.5)
+
+    def test_age_from_epoch_seconds_and_millis(self):
+        self.assertAlmostEqual(qq_official.event_age_seconds(1000, 1005.0), 5.0)
+        self.assertAlmostEqual(
+            qq_official.event_age_seconds(1700000000000, 1700000005.0), 5.0)
+
+    def test_age_unknown_returns_none(self):
+        self.assertIsNone(qq_official.event_age_seconds("", 1000.0))
+        self.assertIsNone(qq_official.event_age_seconds(None, 1000.0))
+        self.assertIsNone(qq_official.event_age_seconds("不是时间", 1000.0))
+
+    def test_stale_gate_is_12_seconds(self):
+        self.assertFalse(qq_official.replay_is_stale(12.0))
+        self.assertTrue(qq_official.replay_is_stale(12.1))
+        self.assertFalse(qq_official.replay_is_stale(None), "时间未知不误杀")
+
+    def test_can_resume_requires_full_session(self):
+        self.assertFalse(qq_official.can_resume("", 7, 100.0, 105.0))
+        self.assertFalse(qq_official.can_resume("SID", None, 100.0, 105.0))
+        self.assertFalse(qq_official.can_resume("SID", 7, 0.0, 105.0))
+
+    def test_can_resume_within_12s_window(self):
+        self.assertTrue(qq_official.can_resume("SID", 7, 100.0, 111.9))
+        self.assertFalse(qq_official.can_resume("SID", 7, 100.0, 112.1))
+        self.assertFalse(qq_official.can_resume("SID", 7, 200.0, 105.0),
+                         "时钟回拨不补发")
+
+    def test_resume_payload_shape(self):
+        p = qq_official.build_resume_payload("TOK", "SID", 7)
+        self.assertEqual(p["op"], 6)
+        self.assertEqual(p["d"]["token"], "QQBot TOK")
+        self.assertEqual(p["d"]["session_id"], "SID")
+        self.assertEqual(p["d"]["seq"], 7)
+
+    def test_login_sends_resume_when_session_fresh(self):
+        bot = self._bot()
+        bot._session_id = "SID"
+        bot._seq = 7
+        bot._session_ended_at = time.time() - 3.0
+        sent = []
+
+        class FakeConn:
+            def send_text(self, text):
+                sent.append(json.loads(text))
+
+        with patch.object(qq_official, "flog"), \
+             patch.object(qq_official, "trace_chain", return_value=False):
+            bot._login(FakeConn(), "TOK")
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["op"], 6)
+        self.assertTrue(bot._resuming)
+
+    def test_login_falls_back_to_identify_when_expired(self):
+        bot = self._bot()
+        bot._session_id = "SID"
+        bot._seq = 7
+        bot._session_ended_at = time.time() - 30.0
+        sent = []
+
+        class FakeConn:
+            def send_text(self, text):
+                sent.append(json.loads(text))
+
+        with patch.object(qq_official, "flog"), \
+             patch.object(qq_official, "trace_chain", return_value=False):
+            bot._login(FakeConn(), "TOK")
+        self.assertEqual(sent[0]["op"], 2)
+        self.assertEqual(bot._session_id, "")
+        self.assertIsNone(bot._seq)
+        self.assertFalse(bot._resuming)
+
+    def test_replay_expired_drops_old_event(self):
+        bot = self._bot()
+        now = time.time()
+        old = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now - 20))
+        fresh = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now - 3))
+        with patch.object(qq_official, "flog"), \
+             patch.object(qq_official, "trace_chain", return_value=False):
+            self.assertTrue(bot._replay_expired(
+                {"t": "GROUP_MESSAGE_CREATE", "d": {"timestamp": old}}))
+            self.assertFalse(bot._replay_expired(
+                {"t": "GROUP_MESSAGE_CREATE", "d": {"timestamp": fresh}}))
+            self.assertFalse(bot._replay_expired(
+                {"t": "GROUP_MESSAGE_CREATE", "d": {}}), "没时间戳不误杀")
+
+    def test_ready_stores_session_id_and_resumed_ends_replay(self):
+        bot = self._bot()
+        frames = [
+            ("text", json.dumps({"op": 0, "s": 1, "t": "READY",
+                                 "d": {"session_id": "SID-1", "user": {}}}).encode()),
+            ("text", json.dumps({"op": 0, "s": 2, "t": "RESUMED",
+                                 "d": ""}).encode()),
+        ]
+
+        class FakeConn:
+            def __init__(self):
+                self.frames = list(frames)
+
+            def recv_message(self):
+                if not self.frames:
+                    raise RuntimeError("end-of-frames")
+                return self.frames.pop(0)
+
+        bot._resuming = True
+        with patch.object(qq_official, "flog"), \
+             patch.object(qq_official, "trace_chain", return_value=False), \
+             patch.object(bot, "_on_event"):
+            with self.assertRaises(RuntimeError):
+                bot._loop(FakeConn(), "TOK")
+        self.assertEqual(bot._session_id, "SID-1")
+        self.assertFalse(bot._resuming)
+
+    def test_stale_replay_event_never_reaches_dispatch(self):
+        bot = self._bot()
+        old = time.strftime("%Y-%m-%dT%H:%M:%S",
+                            time.localtime(time.time() - 30))
+        pkt = {"op": 0, "s": 9, "t": "GROUP_MESSAGE_CREATE",
+               "d": {"timestamp": old, "content": "wm boltor"}}
+
+        class FakeConn:
+            def __init__(self):
+                self.frames = [("text", json.dumps(pkt).encode())]
+
+            def recv_message(self):
+                if not self.frames:
+                    raise RuntimeError("end-of-frames")
+                return self.frames.pop(0)
+
+        bot._resuming = True
+        with patch.object(qq_official, "flog"), \
+             patch.object(qq_official, "trace_chain", return_value=False), \
+             patch.object(bot, "_on_event") as dispatch:
+            with self.assertRaises(RuntimeError):
+                bot._loop(FakeConn(), "TOK")
+        dispatch.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
