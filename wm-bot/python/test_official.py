@@ -1145,5 +1145,30 @@ class TestReplyLatencySeconds(unittest.TestCase):
         self.assertRegex(sent[0], r"⏱ 响应时间 \d+\.\d 秒$")
 
 
+    def test_idle_timeout_can_repair_dead_heartbeat_chain(self):
+        """读超时必须晚于心跳最小间隔，否则 Timer 断链时空闲补发会被挡掉。"""
+        self.assertGreater(qq_official.GATEWAY_IDLE_FACTOR,
+                           qq_official.GATEWAY_HB_MIN_GAP,
+                           "空闲超时小于最小间隔时，读循环永远补不出第一条心跳")
+
+    def test_idle_heartbeat_fires_after_one_idle_timeout(self):
+        """Timer 断链后，一次空闲读超时的间隔就足以补发 op1 心跳。"""
+        bot = qq_official.OfficialBot("app", "sec", lambda t, c: None)
+        bot._hb_interval = 41.25
+        bot._last_hb_at = (time.time()
+                           - 41.25 * qq_official.GATEWAY_IDLE_FACTOR)
+        sent = []
+
+        class FakeConn:
+            def send_text(self, text):
+                sent.append(text)
+
+        with patch.object(qq_official, "flog"):
+            fired = bot._idle_heartbeat(FakeConn())
+        self.assertTrue(fired, "一次空闲超时就该补发心跳，不能等到第二轮")
+        self.assertEqual(len(sent), 1)
+        self.assertIn('"op": 1', sent[0])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

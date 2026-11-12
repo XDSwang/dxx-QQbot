@@ -175,6 +175,15 @@ class WSConn:
                 chunk = self.sock.recv(4096)
             except socket.timeout:
                 if self._frame_started:
+                    # 帧读了一半必须继续等（否则剩余字节会被下一帧当成帧头）；但这段
+                    # 等待绕过了 recv_message 的空闲回调，上层拿不到心跳时机，网关
+                    # 60s 收不到 op1 就会关连接。补一次钩子，让半帧等待也能保活。
+                    hook = self.heartbeat_hook
+                    if hook is not None:
+                        try:
+                            hook()
+                        except Exception:
+                            pass
                     continue        # 帧已开始解析：超时不能打断，继续等剩余字节
                 raise               # 缓冲全空 = 真空闲，交给上层（发心跳后继续读）
             if not chunk:

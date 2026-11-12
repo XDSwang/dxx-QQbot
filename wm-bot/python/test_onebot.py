@@ -526,5 +526,59 @@ class TestEcho(unittest.TestCase):
         self.assertEqual(out.strip(), "")
 
 
+class _HalfFrameSock:
+    """动作：按脚本返回字节或抛 socket.timeout，模拟帧读一半时空闲超时。
+
+    参数：chunks，字节块或 socket.timeout 组成的列表，按序消费。
+    返回：无。
+    副作用：消费 chunks；每次抛超时把 timeouts 加一。
+    """
+
+    def __init__(self, chunks):
+        self._chunks = list(chunks)
+        self.timeouts = 0
+
+    def recv(self, n):
+        """动作：返回下一块字节；遇到超时标记就抛 socket.timeout。
+
+        参数：n，调用方期望读取的字节数（模拟对象不截断，沿用 socket 签名）。
+        返回：bytes。
+        副作用：消费一个块；超时标记让 timeouts 加一并抛出 socket.timeout。
+        """
+        if not self._chunks:
+            raise socket.timeout()
+        chunk = self._chunks.pop(0)
+        if chunk is socket.timeout:
+            self.timeouts += 1
+            raise socket.timeout()
+        return chunk
+
+
+class TestPartialFrameHeartbeat(unittest.TestCase):
+    def test_half_frame_timeout_calls_hook(self):
+        """帧读了一半超时：等剩余字节的同时要给上层一次保活机会。"""
+        frame = onebot._make_frame(0x1, b"ok", mask=False)
+        sock = _HalfFrameSock([frame[:2], socket.timeout, frame[2:]])
+        conn = onebot.WSConn(sock, client_mask=True)
+        calls = []
+        conn.heartbeat_hook = lambda: calls.append(1)
+        typ, payload = conn.recv_message()
+        self.assertEqual((typ, payload), ("text", b"ok"))
+        self.assertEqual(len(calls), 2, "半帧等待 1 次 + 完整帧 1 次，缺一次就是没保活")
+
+    def test_half_frame_hook_error_does_not_break_frame(self):
+        """心跳钩子抛异常不能打断半帧等待，剩余字节仍要拼成完整帧。"""
+        frame = onebot._make_frame(0x1, b"ok", mask=False)
+        sock = _HalfFrameSock([frame[:2], socket.timeout, frame[2:]])
+        conn = onebot.WSConn(sock, client_mask=True)
+
+        def bad_hook():
+            raise RuntimeError("心跳发送失败")
+
+        conn.heartbeat_hook = bad_hook
+        typ, payload = conn.recv_message()
+        self.assertEqual((typ, payload), ("text", b"ok"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

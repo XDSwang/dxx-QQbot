@@ -329,7 +329,10 @@ GATEWAY_HEARTBEAT_GRACE = 8.0     # 间隔 + 8s 仍没发出 op1 = 心跳链断�
 # 60s 整被网关 socket closed）。读循环是主线程、一定活着，但它原先只能「收到帧」
 # 时校验心跳——群里安静时永远等不到帧。故把 socket 读超时压到心跳间隔的这个倍数：
 # 空闲超时本身就是一次心跳时机，由读循环亲自补发，彻底不依赖 Timer 线程。
-GATEWAY_IDLE_FACTOR = 0.4      # socket 读超时 = 心跳间隔 × 该值（比心跳来得早）
+# 读超时必须落在「距上次心跳已超过 GATEWAY_HB_MIN_GAP 个周期」之后：取 0.4 时
+# 前两次 16.5s 超时都会被最小间隔挡掉，要等到 33s 才发出第一条心跳，Timer 链
+# 一断就赶不上网关 60s 踢线。0.9 让每次空闲超时都能补发，频率仍贴近心跳间隔。
+GATEWAY_IDLE_FACTOR = 0.9      # socket 读超时 = 心跳间隔 × 该值（比心跳来得早）
 GATEWAY_HB_MIN_GAP = 0.75      # 距上次心跳不足「间隔 × 该值」就不重复补发
 # 正常指令「收到事件 → 回复送达」的目标上限（秒）。卡片图走官方素材上传，
 # 三步 HTTP 在网络差时能拖到 45s 以上；预算耗尽就跳过传图、直发完整文本，
@@ -969,6 +972,10 @@ class OfficialBot:
         self._session_started_at = now
         self._last_frame_at = now
         self._last_ack_at = now
+        # 新会话不继承上一条连接的心跳节奏：否则第一帧会被旧时间戳判成「心跳链
+        # 超时」，先用旧间隔发一次 op1 并建一条马上被 Hello 拆掉的 Timer 链。
+        self._hb_interval = 0.0
+        self._last_hb_at = 0.0
         trace_chain("连接", "已连网关 %s%s，会话开始" % (host, path))
         try:
             self._loop(conn, token)
