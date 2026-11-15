@@ -570,6 +570,22 @@ class TestOnEvent(unittest.TestCase):
         self.assertTrue(qq_official._is_at_bot("<@!%s> 监控" % bid, bid, ""))
         self.assertTrue(qq_official._is_at_bot("<@//%s/> 监控" % bid, bid, ""))
 
+    def test_mention_hits_bot_by_name(self):
+        """群 @机器人：正文是群作用域占位 openid（与全局 openid 不同），但 mentions
+        字段里按展示名能认出机器人；不误认 @普通成员。"""
+        mentions_bot = [{"type": "member", "id": "9700B570215F656CE30231EE174ED3C1",
+                         "name": "自动化服务查询_D/XX/"}]
+        mentions_member = [{"type": "member", "id": "7A3B9C1D", "name": "小明"}]
+        # 全局 openid 与占位不同，单比仍 False；靠 mentions 名命中
+        hit, oid = qq_official._mention_hits_bot(
+            mentions_bot, "9481694390289337455", "自动化服务查询_D/XX/")
+        self.assertTrue(hit)
+        self.assertEqual(oid, "9700B570215F656CE30231EE174ED3C1")
+        # @普通成员不应误认
+        hit2, _ = qq_official._mention_hits_bot(
+            mentions_member, "9481694390289337455", "自动化服务查询_D/XX/")
+        self.assertFalse(hit2)
+
     def test_full_message_at_bot_literal_nickname_unknown_identity(self):
         """线上故障回归：全量模式里 @机器人 是明文「@昵称」，而 bot_openid / bot_name
         都没拿到（/_users/@me 失败 / 时机未到）——旧的昵称兜底直接失效，免前缀的监控

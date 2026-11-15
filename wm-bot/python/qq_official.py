@@ -236,6 +236,21 @@ def flog(msg, now=None):
         pass
 
 
+def life(thread, event, **kv):
+    """动作：写一条【线程生命周期】日志，固定「线程= / 事件=」+ key=value。
+
+    用途：手机断电/Doze 冻结时，事后看 bot_flow.log 就能一眼分清是
+      「网关接收线程断了（连事件都没收到）」还是「回复线程卡住/没发出」，
+      以及「断线空窗有多久」——不用再靠猜。
+    参数：thread 线程名（网关接收 / 回复 / 推送）；event 事件名（启动/会话建立/
+      会话结束/重连等待/收到事件/入队/开始处理/已发送/静默/退出/异常）；
+      kv 该事件的证据字段。返回：无。副作用：追加一行流程日志。
+    """
+    parts = " ".join("%s=%s" % (k, v) for k, v in sorted(kv.items()))
+    flog("[LIFE] 线程=%s 事件=%s%s" % (thread, event,
+                                     (" | " + parts) if parts else ""))
+
+
 def format_latency_seconds(elapsed):
     """动作：把耗时数值格式化成「X.X 秒」这一统一单位文本。
 
@@ -245,6 +260,20 @@ def format_latency_seconds(elapsed):
     副作用：无，纯计算，便于测试。
     """
     return "%.1f 秒" % max(0.0, float(elapsed))
+
+
+def format_wall_clock(epoch_seconds=None):
+    """动作：把墙钟秒格式化成完整日期时刻（毫秒），供流程日志写真实开始时间。
+
+    参数：
+      epoch_seconds：time.time() 秒数；None 表示取当前时刻。
+    返回：本地时区的「YYYY-MM-DD HH:MM:SS.mmm」文本。
+    副作用：无，纯格式化，便于测试。
+    """
+    now = time.time() if epoch_seconds is None else float(epoch_seconds)
+    return "%s.%03d" % (
+        time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+        int((now % 1.0) * 1000))
 
 
 def build_reply_latency(recv_monotonic, now_monotonic):
@@ -262,21 +291,90 @@ def build_reply_latency(recv_monotonic, now_monotonic):
     return elapsed, note
 
 
-def log_reply_latency(recv_monotonic, way, client_seconds=None):
+def _parse_event_epoch(ts):
+    """动作：把事件时间戳解析成 epoch 秒（float），解析失败返回 None。
+
+    支持秒 / 毫秒 epoch 数字与 ISO8601 字符串；不做负数 clamp，负值原样返回，
+    交给调用方判断（时钟偏移时可能是负数，不能当成 0）。
+    """
+    if ts is None or str(ts).strip() == "":
+        return None
+    try:
+        text = str(ts).strip()
+        if text.replace(".", "", 1).isdigit():
+            value = float(text)
+            if value > 1e11:          # 毫秒级 epoch
+                value /= 1000.0
+            return value
+        parsed = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return parsed.timestamp()
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def compute_reply_latency(ctx, now_monotonic=None, now_wall=None):
+    """动作：算本次回复的真实耗时，并生成随回复发出的秒数说明。
+
+    基准优先用服务端事件时间戳(d.timestamp)：它代表「消息被服务端接收到」的
+    第一时刻，断线补发(RESUME)回来的旧事件也带原始时间戳，这样响应时间才是
+    用户真正等待的时长（服务端收到 → 我们发出），而不是「补发时刻 → 发出」的
+    假短值。
+
+    冻结/挂起的容错（2026-11-13 实测修正）：手机熄屏被 Doze 冻结后，进程可能
+    几分钟不被调度，恢复后才把回复发出。这段时间【是真实等待】，必须算进去。
+    旧逻辑用「12 秒补发窗口 ×5 = 60 秒」当上限，把 76/107 秒当脏数据丢掉，
+    再回落到 CLOCK_MONOTONIC —— 而 Android 深睡期间 monotonic 不推进，挂起
+    时间被整段抹掉，于是显示 0.0 / 5.9 秒的假短值。现改为：
+      ① 服务端时间戳：只要 age 在 [0, REPLY_LATENCY_MAX_SECONDS] 就采信；
+      ② 本地墙钟收到时刻 recv_wall：time.time() 随真实时间推进，冻结也照走；
+      ③ 本地 monotonic：仅测试 / 老路径没有上面两个基准时的最后兜底。
+    """
+    c = ctx or {}
+    now_mono = time.monotonic() if now_monotonic is None else float(now_monotonic)
+    now_w = time.time() if now_wall is None else float(now_wall)
+    note_of = lambda v: "\n\n⏱ 响应时间 " + format_latency_seconds(v)
+    # ① 服务端事件时间戳优先：断线补发的旧事件也带原始时间戳，按它算才不会
+    #    把「重连后才分发」误当成刚收到。
+    ts = c.get("event_ts")
+    epoch = _parse_event_epoch(ts)
+    if epoch is not None:
+        age = now_w - epoch
+        # 冻结几分钟是合法的长等待；只有时间戳落在未来（时钟偏移）或离谱地旧
+        # 才不可信。别再用补发窗口当响应时间上限。
+        if 0.0 <= age <= REPLY_LATENCY_MAX_SECONDS:
+            elapsed = max(0.0, age)
+            return (elapsed, note_of(elapsed), "server-ts")
+    # ② 本地墙钟收到时刻：服务端时间戳缺失/解析失败/时钟偏移时用它。墙钟
+    #    在深睡期间照样推进，不会把挂起时间抹成 0。
+    recv_wall = c.get("recv_wall")
+    if recv_wall is not None:
+        elapsed = max(0.0, now_w - float(recv_wall))
+        return (elapsed, note_of(elapsed), "local-wall")
+    # ③ 最后兜底（不含挂起时间的时钟，仅测试 / 老路径）。
+    recv = float(c.get("recv_monotonic") or now_mono)
+    elapsed = max(0.0, now_mono - recv)
+    return elapsed, note_of(elapsed), "local-mono"
+
+
+def log_reply_latency(elapsed, way, client_seconds=None, source=None):
     """动作：把「收到 → 送达」的真实耗时追加一条流程日志（单位秒）。
 
     参数：
-      recv_monotonic：收到消息时的 time.monotonic()
+      elapsed：本次回复的真实耗时（秒），与用户端显示同源（均来自
+        compute_reply_latency），保证两边对照一致；负数按 0 处理
       way：实际送达的通道名，写进日志便于区分图片 / 文本
       client_seconds：用户端消息里显示的秒数；None 表示这条回复没带注记
+      source：计时基准（server-ts / local-wall / local-mono），便于事后判断
+        这条秒数是按服务端时间戳还是本地时钟算的
     返回：无。
     副作用：向流程日志追加一行；写日志失败由 flog 自己吞掉。
     """
-    elapsed = max(0.0, time.monotonic() - float(recv_monotonic))
+    elapsed = max(0.0, float(elapsed))
     shown = ("" if client_seconds is None
              else " 用户端显示 " + format_latency_seconds(client_seconds))
-    flog("响应耗时 %s 通道=%s%s"
-         % (format_latency_seconds(elapsed), way, shown))
+    src = (" 基准=%s" % source) if source else ""
+    flog("响应耗时 %s 通道=%s%s%s"
+         % (format_latency_seconds(elapsed), way, shown, src))
 
 
 # ---------------- 消息链路记录（主链三层 + 网关辅助层） ----------------
@@ -339,10 +437,20 @@ GATEWAY_HB_MIN_GAP = 0.75      # 距上次心跳不足「间隔 × 该值」就�
 # 保证用户先在时限内拿到内容。用户 2026-11-12 要求 17 秒。
 REPLY_SLA_SECONDS = 17.0
 # 留给最后一次文本发送的时间（秒）：剩余预算不足它就不再尝试上传图片。
-REPLY_TEXT_RESERVE_SECONDS = 4.0
+# 2026-11-13 用户确认「不能再晚」：SLA 总账仍 17 秒、预算起点仍按服务端收到
+# 时刻算（排队照扣），只调内部配额；11:33 用户把文本预留定为 3 秒，卡片图
+# 上传上限相应为 14 秒。文本发送本身没有 deadline 参数，不受这个预留值截断。
+REPLY_TEXT_RESERVE_SECONDS = 3.0
 # 用户 2026-11-12 要求：断线补发只有 12 秒内还有意义，超时的旧消息不回。
 # 同一闸门管两处：断线多久内才尝试 op6 Resume、补发回来的事件年龄上限。
 REPLY_RESUME_MAX_SECONDS = 12.0
+# 响应时间可信上限（秒）：手机熄屏被 Doze 冻结几分钟后恢复才发出，这中间的
+# 等待是【真实的】，必须显示给用户（2026-11-13 实测：08:14:54 收到 →08:16:41
+# 才发出，107 秒却显示 0.0 秒）。旧逻辑拿「12 秒补发窗口 ×5 = 60 秒」当上限，
+# 把 76/107 秒当成时钟偏移丢掉、回落到 CLOCK_MONOTONIC（Android 深睡期间
+# monotonic 不推进，挂起时间被抹掉 → 显示假短值）。补发闸门≠响应时间上限：
+# 这里放宽到 1 小时，只有时间戳落在未来或离谱地旧才回落本地时钟。
+REPLY_LATENCY_MAX_SECONDS = 3600.0
 
 
 def gateway_is_stale(last_frame_at, last_ack_at, now, interval, factor):
@@ -481,8 +589,24 @@ TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken"
 # 全都在这一位里，免 @ / 主动发言是群资料页开关，不需要改 intents。
 DEFAULT_INTENTS = 33554432
 
+# BLE App 唤醒接口：与 ble_adv_app/AdvService 的本地监听端口保持一致。
+# 属于自有机接口，不受同域名访问节流限制（通用规范 1.8 例外）。
+BLE_WAKE_HOST = "127.0.0.1"
+BLE_WAKE_PORT = 9876
+BLE_WAKE_TIMEOUT_SECONDS = 3
+BLE_WAKE_DELAY_SECONDS = 10
+BLE_WAKE_MIN_GAP_SECONDS = 30
+# 预挂：在线时周期性续推同一个短闹钟；进程被冻结后不再续推，已挂闹钟到点触发。
+# 延时必须大于预挂周期，否则闹钟会在两次预挂之间先触发，失去「死亡开关」语义。
+BLE_WAKE_PREARM_GAP_SECONDS = 120
+BLE_WAKE_PREARM_DELAY_SECONDS = 180
+OFFLINE_NOTICE_MIN_GAP_SECONDS = 300
+
 # 主动推送失败日志的节流时间戳（只影响日志，不影响逻辑）
 _active_fail_at = [0.0]
+# 两个辅助能力的节流时间戳：只挡重复广播 / 重复闹钟，不参与消息主链路
+_ble_wake_last_at = [0.0]
+_offline_notice_last_at = [0.0]
 
 
 # ---------------- 鉴权：access_token 获取与刷新 ----------------
@@ -591,6 +715,93 @@ def broadcast_to_groups(appid, secret, api_base, groups, text, kind="group"):
             failed += 1
             flog(f"广播失败: {kind} {gid} {info}")
     return sent, failed
+
+
+def request_ble_wakeup(delay_seconds=BLE_WAKE_DELAY_SECONDS):
+    """向本机 BLE App 请求挂一次短闹钟，借系统唤醒缩短 WS 断线空窗。
+
+    参数：delay_seconds —— 闹钟延时秒数（App 侧会夹到 5~300 秒）。
+    返回：True 表示已送达并挂上；False 表示开关关闭 / 冷却期 / 连接失败。
+    副作用：向 127.0.0.1:9876 发一条 "seq WAKE <delay>" 并读回执、写流程日志；
+            本地失败只记日志、不抛异常，绝不阻断重连。
+    前置条件：由断线分支或在线预挂循环调用；同一进程 30 秒内最多发一次。
+    """
+    if not bot_config.flag("WM_BLE_WAKE", True):
+        return False
+    now = time.time()
+    if now - _ble_wake_last_at[0] < BLE_WAKE_MIN_GAP_SECONDS:
+        flog("BLE 唤醒请求跳过（冷却期内）")
+        return False
+    _ble_wake_last_at[0] = now
+    seq = int(time.time() * 1000)
+    line = "%d WAKE %d\n" % (seq, delay_seconds)
+    sock = None
+    try:
+        sock = socket.create_connection((BLE_WAKE_HOST, BLE_WAKE_PORT),
+                                        timeout=BLE_WAKE_TIMEOUT_SECONDS)
+        sock.settimeout(BLE_WAKE_TIMEOUT_SECONDS)
+        sock.sendall(line.encode("utf-8"))
+        reply = sock.recv(256).decode("utf-8", "replace").strip()
+        flog("BLE 唤醒请求成功 reply=%s" % reply)
+        return True
+    except Exception as exc:
+        flog("BLE 唤醒请求失败 %s: %s" % (type(exc).__name__, exc))
+        return False
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+
+def prearm_ble_wake_loop(stop_event):
+    """在线时周期性续推 BLE 短闹钟，进程冻结后靠系统持有的闹钟唤醒。
+
+    参数：stop_event —— 进程停止事件，置位后循环立即退出。
+    返回：无。
+    副作用：启动即发一次、其后每 BLE_WAKE_PREARM_GAP_SECONDS 秒发一次本地
+            WAKE 命令并写流程日志；不持有文件 / socket 等长生命周期资源。
+    前置条件：调用方已确认 WM_BLE_WAKE 开关打开；同一个进程只启动一条本循环。
+    """
+    # App 侧同一 requestCode 用 FLAG_UPDATE_CURRENT，重复预挂只会顺延同一个闹钟：
+    # 进程活着就一直不触发，冻结后没人续推，最后一次挂的闹钟才到点唤醒系统。
+    request_ble_wakeup(BLE_WAKE_PREARM_DELAY_SECONDS)
+    while not stop_event.wait(BLE_WAKE_PREARM_GAP_SECONDS):
+        request_ble_wakeup(BLE_WAKE_PREARM_DELAY_SECONDS)
+
+
+def send_offline_notice(appid, secret, api_base, gap_seconds):
+    """重连成功后给授权群发一条纯文字离线提示，告知断线期 @ 已被丢弃需重发。
+
+    参数：appid / secret / api_base —— OpenAPI 凭证与根地址；
+          gap_seconds —— 本次会话建立前实测的断线空窗秒数。
+    返回：(sent, failed)；开关关闭或冷却期内返回 (0, 0)。
+    副作用：读群白名单并逐群发一条主动消息（走 broadcast_to_groups）、写流程日志；
+            任何异常都只记日志，不把异常抛回网关读循环。
+    前置条件：只在空窗 > 20 秒时调用；同一进程 300 秒内最多广播一次。
+    """
+    if not bot_config.flag("WM_OFFLINE_NOTICE", True):
+        return 0, 0
+    now = time.time()
+    if now - _offline_notice_last_at[0] < OFFLINE_NOTICE_MIN_GAP_SECONDS:
+        flog("离线提示跳过（冷却期内）gap=%.1fs" % gap_seconds)
+        return 0, 0
+    _offline_notice_last_at[0] = now
+    try:
+        groups_file = os.environ.get("WM_QQ_GROUPS_FILE",
+                                     str(qq_common.DEFAULT_GROUPS_FILE))
+        groups = qq_common.load_allowed_groups(groups_file)
+        minutes = max(1, int(round(gap_seconds / 60)))
+        text = ("⚠️ 机器人刚恢复连接（离线约 %d 分钟）。离线期间的 @/指令 "
+                "QQ 不缓存、已丢失，请重发一次。" % minutes)
+        flog("离线提示准备广播 gap=%.1fs 群数=%d" % (gap_seconds, len(groups)))
+        sent, failed = broadcast_to_groups(appid, secret, api_base, groups, text)
+        flog("离线提示广播结果 sent=%d failed=%d" % (sent, failed))
+        return sent, failed
+    except Exception as exc:
+        flog("离线提示异常 %s: %s" % (type(exc).__name__, exc))
+        return 0, 1
 
 
 # ---------------- 发图片（富媒体：先上传拿 file_info，再 msg_type=7） ----------------
@@ -750,7 +961,34 @@ def _text_mentions_bot(raw, bot_name):
     return t.startswith("@" + bot_name) or t.startswith("＠" + bot_name)
 
 
-def _is_at_bot(raw, bot_openid, bot_name):
+def _mention_hits_bot(mentions, bot_openid, bot_name, group_openid=None):
+    """群消息的 mentions 字段里是否包含「机器人」本身（群 @ 的权威来源）。
+
+    QQ 官方群里 @机器人 时，消息正文里是群作用域占位 openid（如 <@9700B570...>），
+    与 GET /users/@me 返回的全局 openid（如 9481694390289337455）并不是同一个，
+    单拿全局 openid 去比永远对不上 → 免前缀指令被当闲聊静默（「@ 了没反应」）。
+    mentions 字段直接列出被 @ 的实体，按 type=='bot' / 展示名 / 全局 openid 任一命中即可
+    确认 @的是机器人。返回 (是否命中, 命中的群作用域 openid 或 None) —— 调用方可把群作用域
+    openid 记下来，供后续精确比对与「@ 回对方」使用。
+    """
+    for m in (mentions or []):
+        if not isinstance(m, dict):
+            continue
+        mid = str(m.get("id") or "").strip()
+        mname = str(m.get("name") or m.get("username") or "").strip()
+        mtype = str(m.get("type") or "").strip().lower()
+        if mtype == "bot":
+            return True, mid or None
+        if bot_name and mname:
+            if mname == bot_name or mname.startswith(bot_name) or (
+                    len(bot_name) >= 3 and bot_name.startswith(mname)):
+                return True, mid or None
+        if (bot_openid and mid and mid == bot_openid) or (group_openid and mid and mid == group_openid):
+            return True, mid or None
+    return False, None
+
+
+def _is_at_bot(raw, bot_openid, bot_name, group_openid=None):
     """全量群消息里，这条消息是否 @ 了机器人（决定 at_me）。
 
     覆盖官方全部 @机器人 占位形态：
@@ -763,8 +1001,9 @@ def _is_at_bot(raw, bot_openid, bot_name):
     # 1) 已知自身 openid：精确比对，[<@ 与 >] 之间任意装饰（! / // / 单斜杠 / 无装饰）
     #    都认；只认机器人自身 openid，绝不误判 @普通成员（成员 id 与机器人不同）。
     #    覆盖 <@id> / <@!id> / <@//id/> / <@/id/> 等所有形态。
-    if bot_openid and re.search(r"<@[^>]*%s[^>]*>" % re.escape(bot_openid), raw):
-        return True
+    for _bid in (bot_openid, group_openid):
+        if _bid and re.search(r"<@[^>]*%s[^>]*>" % re.escape(_bid), raw):
+            return True
     # 2) 宽匹配：官方 @机器人 占位形态（<@!id> / <@//id/>）；不含纯 <@id>（那是 @成员），
     #    避免把「@普通成员」误当「@机器人」去 @ 回。
     if _BOT_MENTION_RE.search(raw):
@@ -852,6 +1091,10 @@ class OfficialBot:
         # 自身 openid（READY.user.id / /users/@me.id）：全量消息里「@机器人」还会
         # 写成不带叹号的 <@openid>，只能靠它精确比对，别把 @普通成员也当成 @我。
         self.bot_openid = ""
+        # 群作用域 openid（群里 @机器人 时正文占位符 <@群作用域id> 用的就是它，
+        # 与 /users/@me 的全局 openid 不是同一个）——没有它，全量模式下「@机器人 x」
+        # 精确比对永远对不上、免前缀指令被当闲聊静默。值稳定，从日志占位符提取填入。
+        self.bot_group_openid = os.environ.get("WM_QQ_BOT_GROUP_OPENID", "") or ""
         self._self_tries = 0
 
     def stop(self):
@@ -1009,18 +1252,38 @@ class OfficialBot:
         # 启动即落一条追加式存证：日志里连这行都没有 = 进程没起来 / 被冻结，
         # 有这行但一直没有「收到」= 网关没推事件，两者一眼分开。
         trace_chain("连接", "进程已启动，进入 run_forever（准备连接网关）")
+        life("网关接收", "启动", tid=threading.current_thread().name)
+        # 预挂与网关读循环解耦：读循环卡住 / 断线时仍持续续推未到期闹钟。
+        if bot_config.flag("WM_BLE_WAKE", True):
+            threading.Thread(target=prearm_ble_wake_loop,
+                             args=(self._stop,), daemon=True,
+                             name="ble-wake-prearm").start()
+        round_no = 0
         try:
             while not self._stop.is_set():
+                round_no += 1
                 try:
                     self._connect_loop()
                 except Exception as e:
                     print(f"[official] 连接/处理出错: {e}", file=sys.stderr)
                     flog(f"连接/处理出错，准备重连: {e}")
+                    life("网关接收", "异常", 轮次=round_no,
+                         原因=("%s: %s" % (type(e).__name__, str(e)[:120])))
                     trace_chain("连接", "连接异常，准备重连: %s" % str(e)[:200])
+                # 断线瞬间进程还活着（上面这条日志能写出来就是证据），趁此刻请
+                # BLE App 挂一次短闹钟：系统唤醒有机会让被冻结的重连等待恢复调度。
+                # 失败只记日志，绝不阻断重连。
+                if not self._stop.is_set():
+                    request_ble_wakeup()
+                # 代码只等 5 秒就重连；若日志里「重连等待」到下次「会话建立」
+                # 相隔几分钟，那是进程被 Doze 冻结没被调度，不是重连间隔太大。
+                life("网关接收", "重连等待", 轮次=round_no, 等待秒=5)
                 if self._stop.wait(5):
                     break
         except KeyboardInterrupt:
             self.stop()
+        finally:
+            life("网关接收", "退出", 轮次=round_no)
 
     # ---- 连接并维持网关会话 ----
     def _connect_loop(self):
@@ -1047,6 +1310,20 @@ class OfficialBot:
         print(f"[official] 已连网关 {host}{path}", file=sys.stderr)
         flog(f"已连网关 {host}{path}")
         now = time.time()
+        # 「上次会话结束 → 本次会话建立」的真实空窗：代码只等 5 秒，超出即连接
+        # 曾中断（多为网络断开 / WiFi 休眠 / 手机切网；也可能进程被冻）。
+        # 显式落盘，事后不用猜「重连怎么这么久」。
+        gap = (now - self._session_ended_at) if self._session_ended_at else 0.0
+        life("网关接收", "会话建立", host=host,
+             断线空窗秒=round(gap, 1),
+             判定=("空窗偏大(多为网络中断或进程未调度)" if gap > 20 else "正常重连"))
+        if gap > 20:
+            flog(f"⚠️ 断线空窗 {gap:.1f}s：此窗口内他人@/指令 QQ 不缓存、已丢失，"
+                 f"需对方在连接恢复后重发（即「第一条没反应、第二条才成功」）")
+            # 发提示要取 token + 走 HTTP，放进后台线程，别把刚握手的网关读循环堵住。
+            threading.Thread(target=send_offline_notice,
+                             args=(self.appid, self.secret, self.api_base, gap),
+                             daemon=True).start()
         self._session_started_at = now
         self._last_frame_at = now
         self._last_ack_at = now
@@ -1066,6 +1343,8 @@ class OfficialBot:
                 pass
             # 记下断线时刻：重连时据此判断还在不在 12 秒补发窗口内。
             self._session_ended_at = time.time()
+            life("网关接收", "会话结束",
+                 存活秒=round(self._session_ended_at - self._session_started_at, 1))
             trace_chain("连接", "会话结束，准备重连")
 
     def _fetch_self(self, token):
@@ -1403,10 +1682,23 @@ class OfficialBot:
             # READY / RESUMED 等事件的 d 可能是空串，别让 sorted(d.keys()) 把连接搞崩
             flog(f"非字典事件 t={t} d={str(d)[:80]!r}（已忽略）")
             return
+        # 第一时间记录「服务端收到」信息：本地 monistic 收到时刻 + 服务端事件
+        # 时间戳(d.timestamp) + 是否断线补发。响应时间据此算，保证「服务端收到
+        # → 我们发出」的真实耗时；补发回来的旧事件也带原始时间戳，不会算成假短值。
+        _recv_mono = time.monotonic()
+        _recv_wall = time.time()          # 墙钟会随真实时间推进，冻结挂起也照走
+        _recv_ts = d.get("timestamp")
+        _recv_replay = bool(self._resuming)
         # 被动回复用消息 ID（事件 d.id）。注意：event_id 仅支持特定事件类型，
         # 普通群@/全量群消息/单聊消息事件必须用 msg_id。
         msg_id = d.get("id")
         flog(f"事件分发 t={t} msg_id={msg_id} d_keys={sorted(d.keys())}")
+        if t in ("GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE",
+                 "C2C_MESSAGE_CREATE"):
+            # 关键分界点：没有这行 = 消息根本没到网关事件流（断线窗口内发出，
+            # QQ 不缓存 → 永久丢）；有这行但没有后面的「回复/已发送」= 回复链路卡住。
+            life("网关接收", "收到事件", t=t, msg_id=msg_id,
+                 补发=_recv_replay)
 
         # ---- 1<<25 自带的关系 / 主动消息开关事件（无需额外 intents） ----
         if t in ("GROUP_MSG_RECEIVE", "C2C_MSG_RECEIVE"):
@@ -1456,6 +1748,10 @@ class OfficialBot:
                    "member_openid": mo,
                    # 链路日志「收到」层要用的原始内容 / 对方昵称 / 事件类型
                    "raw": raw, "nickname": name, "event": t}
+            ctx["recv_monotonic"] = _recv_mono
+            ctx["recv_wall"] = _recv_wall
+            ctx["event_ts"] = _recv_ts
+            ctx["replay"] = _recv_replay
             self._dispatch_reply(token, "group", group_openid, text, ctx, msg_id)
         elif t == "GROUP_MESSAGE_CREATE":
             # 群消息「全量模式」：机器人在 q.qq.com 开了「接收所有消息」后，
@@ -1475,17 +1771,26 @@ class OfficialBot:
                    "user_id": mo or uo,
                    "member_openid": mo,
                    "raw": raw, "nickname": name, "event": t}
+            ctx["recv_monotonic"] = _recv_mono
+            ctx["recv_wall"] = _recv_wall
+            ctx["event_ts"] = _recv_ts
+            ctx["replay"] = _recv_replay
             # 全量模式下「@机器人 x」也走这个事件：QQ 各版本占位形态不一（<@!id> /
             # <@//id/> / <@//id>（缺结尾斜杠）/ <@id>（无斜杠无叹号），openid 还可能
             # 含连字符。识别成 @机器人 才能走「免前缀 + @ 回对方」，否则会被当闲聊静默
             # —— 用户看到的就是「@ 了没反应」。精确命中（自身 openid / 明文昵称）才清
             # full_message；宽匹配兜底不清除，避免把 @普通成员 误当 @机器人 去 @ 回。
-            if _is_at_bot(raw, self.bot_openid, self.bot_name):
+            hit, hit_openid = _mention_hits_bot(d.get("mentions"), self.bot_openid, self.bot_name, self.bot_group_openid)
+            if _is_at_bot(raw, self.bot_openid, self.bot_name, self.bot_group_openid) or hit:
                 ctx["at_me"] = True
+                # 记下群作用域 openid（与 /users/@me 的全局 openid 不同），供精确比对 / @ 回使用
+                if hit_openid and not self.bot_openid:
+                    self.bot_openid = hit_openid
+                    flog(f"记下群作用域 bot_openid={hit_openid!r}（来自 mentions）")
                 bot_id = self.bot_openid or ""
                 precise = bool(bot_id
                                and re.search(r"<@[^>]*%s[^>]*>" % re.escape(bot_id), raw or ""))
-                if precise or _text_mentions_bot(raw, self.bot_name):
+                if precise or _text_mentions_bot(raw, self.bot_name) or hit:
                     ctx.pop("full_message", None)
             else:
                 # 兜底：全量模式下，消息里带任意 @ 标记（官方 <@...> 占位符 或 开头明文
@@ -1520,6 +1825,10 @@ class OfficialBot:
                             % (openid, name or "-", raw, text))
             ctx = {"channel": "private", "group_id": openid,
                    "raw": raw, "nickname": name, "event": t}
+            ctx["recv_monotonic"] = _recv_mono
+            ctx["recv_wall"] = _recv_wall
+            ctx["event_ts"] = _recv_ts
+            ctx["replay"] = _recv_replay
             self._dispatch_reply(token, "user", openid, text, ctx, msg_id)
         else:
             flog(f"未处理的事件类型 t={t}（已忽略）")
@@ -1537,6 +1846,8 @@ class OfficialBot:
         # 收到时刻只记 monotonic：响应时间统一按秒算，不受系统时间调整影响，
         # 服务端流程日志与用户端消息显示同一个单位，便于逐条对照。
         c.setdefault("recv_monotonic", time.monotonic())
+        # 墙钟兜底：深睡冻结时 monotonic 不推进，只有 time.time() 能把挂起时长算进来
+        c.setdefault("recv_wall", time.time())
         # 自检只是「一条真实样本」：打标只用于日志区分，不产生新消息，
         # 所以不会递归触发自己、也不会刷屏。
         tag = ""
@@ -1559,9 +1870,12 @@ class OfficialBot:
             return
         key = "%s:%s" % (kind, target_id)
         flog(f"用户查询入队 key={key} msg_id={msg_id} 文本={text!r}")
+        life("回复", "入队", key=key, msg_id=msg_id)
 
         def job():
             flog(f"用户查询开始处理 key={key} msg_id={msg_id} 文本={text!r}")
+            life("回复", "开始处理", key=key, msg_id=msg_id,
+                 tid=threading.current_thread().name)
             try:
                 tok = self.token_mgr.get_token()     # 排队久了 token 可能过期，重新取
             except Exception:
@@ -1602,6 +1916,8 @@ class OfficialBot:
                                       daemon=True, name="reply-%s" % key)
                 self._reply_threads[key] = th
                 th.start()
+                life("回复", "线程启动", key=key, tid=th.name,
+                     待处理=q.qsize())
         q.put(job)
 
     def _reply_worker(self, key, q):
@@ -1609,6 +1925,7 @@ class OfficialBot:
 
         等待用 1 秒一轮的 get，好处是 bot.stop() 时能立刻退出（不然要等满超时）。
         """
+        life("回复", "线程进入", key=key, tid=threading.current_thread().name)
         idle = 0.0
         while not self._stop.is_set():
             try:
@@ -1620,6 +1937,7 @@ class OfficialBot:
                         if q.empty() and self._reply_queues.get(key) is q:
                             self._reply_queues.pop(key, None)
                             self._reply_threads.pop(key, None)
+                            life("回复", "线程退出", key=key, 原因="空闲300秒")
                             return
                     idle = 0.0
                 continue
@@ -1633,23 +1951,75 @@ class OfficialBot:
                 self._reply_queues.pop(key, None)
             if self._reply_threads.get(key) is threading.current_thread():
                 self._reply_threads.pop(key, None)
+        life("回复", "线程退出", key=key, 原因="停止信号")
 
     def _do_reply(self, token, kind, target_id, text, ctx, msg_id):
         if not target_id:
             return
         c = ctx or {}
         recv_monotonic = float(c.get("recv_monotonic") or time.monotonic())
-        elapsed, latency_note = build_reply_latency(
-            recv_monotonic, time.monotonic())
+        # 响应时间基准：服务端事件时间戳优先（服务端收到 → 我们发出，断线补发也
+        # 按原始时间戳算对），本地 monistic 收到时刻兜底。与流程日志同源，便于对照。
+        elapsed, latency_note, _lat_src = compute_reply_latency(
+            c, time.monotonic(), time.time())
         client_elapsed = elapsed
-        # 只有网关事件登记过收到时刻才回显耗时；测试 / 内部直接调用没这字段，
-        # 不凭空造秒数，也不改变它们既有的回复内容。
-        if "recv_monotonic" not in c:
+        # 只有网关事件登记过收到时刻（本地/服务端时间戳/墙钟）才回显耗时；测试 / 内部
+        # 直接调用没这字段，不凭空造秒数，也不改变它们既有的回复内容。
+        has_clock = ("recv_monotonic" in c or c.get("event_ts") is not None
+                     or c.get("recv_wall") is not None)
+        if not has_clock:
             latency_note = ""
             client_elapsed = None
-        # 扣掉文本发送预留，剩下的才是卡片图上传能用的预算。
+        # 扣掉文本发送预留，剩下的才是卡片图上传能用的预算（按入口已耗时算，
+        # 冻结久了就跳过传图直发文本，符合「先让用户拿到内容」）。
         upload_budget = REPLY_SLA_SECONDS - elapsed - REPLY_TEXT_RESERVE_SECONDS
         flog("开始回复 已耗时 %.2fs 上传预算 %.2fs" % (elapsed, upload_budget))
+
+        lat_src = _lat_src
+
+        # 服务端运行日志：写一条真实开始时刻 + 逐阶段耗时，事后能还原「时间
+        # 花在哪」，而不是只留一个「收到→发出」的端到端总秒数（用户端注记仍
+        # 按那个总秒数算，两条口径互不干扰）。
+        reply_start_wall = time.time()
+        reply_start_mono = time.monotonic()
+        last_stage_mono = reply_start_mono
+        start_clock = format_wall_clock(reply_start_wall)
+        recv_clock = format_wall_clock(float(c.get("recv_wall") or reply_start_wall))
+        life("回复", "回复开始", msg_id=msg_id,
+             收到时刻=recv_clock, 开始时刻=start_clock,
+             服务端时间戳=str(c.get("event_ts") or "-").replace(" ", "_"),
+             排队秒=round(elapsed, 2), SLA秒=REPLY_SLA_SECONDS,
+             文本预留秒=REPLY_TEXT_RESERVE_SECONDS,
+             上传预算秒=round(upload_budget, 2))
+
+        def stage(name, **kv):
+            """动作：写一条回复阶段日志，记录真实时刻、距开始秒、本阶段耗时秒。
+
+            参数：name 阶段常量名；kv 该阶段的附加证据字段。返回：无。
+            副作用：追加一行流程日志，并推进本条回复的上次阶段时刻。
+            """
+            nonlocal last_stage_mono
+            now_mono = time.monotonic()
+            life("回复", "阶段", 阶段=name, 时刻=format_wall_clock(),
+                 距开始秒=round(now_mono - reply_start_mono, 2),
+                 阶段耗时秒=round(now_mono - last_stage_mono, 2), **kv)
+            last_stage_mono = now_mono
+
+        def refresh_latency():
+            """动作：在【真正发出前一刻】重算响应时间注记。
+
+            入口那次只用于上传预算；handler 查询、卡片渲染、素材上传、以及手机
+            被 Doze 冻结挂起的时间都发生在入口之后。若注记沿用入口值，就会出现
+            「08:14:54 收到 → 08:16:41 才发出（107 秒）却显示 0.0 秒」。这里用
+            同一份 ctx 按当前时刻重算，保证用户端秒数 = 服务端收到 → 实际发出。
+            副作用：刷新 elapsed / latency_note / client_elapsed / lat_src。
+            """
+            nonlocal elapsed, latency_note, client_elapsed, lat_src
+            if not has_clock:
+                return
+            elapsed, latency_note, lat_src = compute_reply_latency(
+                c, time.monotonic(), time.time())
+            client_elapsed = elapsed
         trace_tag = ""
         try:
             q = qq_common.strip_query_prefix(text) or text
@@ -1663,8 +2033,10 @@ class OfficialBot:
         except Exception as e:
             reply = f"⚠️ 处理出错：{e}"
             flog(f"handler 抛出异常: {e}")
+        stage("handler查询完成")
         if not reply:
             flog("handler 返回空（闲聊未带 dxx  前缀 / 白名单外群静默），不回复")
+            life("回复", "静默", kind=kind, target_id=target_id, msg_id=msg_id)
             bot_config.echo("[silent] %s %s 文本=%r 没命中指令或群不在白名单，不回复"
                             % (kind, target_id, text))
             # 有「收到」没「组装」时，这条能证明事件确实到了，只是被判定静默。
@@ -1736,6 +2108,8 @@ class OfficialBot:
         #    发送失败自动回退下面的富媒体图文混排 / 纯文本。
         if (qq_markdown is not None and qq_markdown.enabled()
                 and upload_budget > 0):
+            # 注记在「发出前一刻」重算，把查询/渲染/冻结等待都算进响应时间
+            refresh_latency()
             # 捕获组装完成、尚未交给客户端渲染的 markdown 原文，供「已发送」层落盘
             built = {}
 
@@ -1751,27 +2125,31 @@ class OfficialBot:
             # 图片没上传成功时换 msg_id 重试毫无意义（还是没图），直接回退发图通道
             no_image = str(info_md).startswith(qq_markdown.NO_IMAGE)
             no_budget = str(info_md).startswith(qq_markdown.NO_BUDGET)
-            if not ok_md and _can_retry() and not no_image:
+            # 预算已尽时换 msg_id 重跑只会秒回 NO_BUDGET，白耗几秒还挤压
+            # 排队中的下一条；只有「素材拿不到」这类与预算无关的失败才值得换通道。
+            if not ok_md and _can_retry() and not no_image and not no_budget:
                 flog(f"markdown 首选通道失败({info_md})，换另一条消息通道重试")
                 # 重试按「收到时刻」重算剩余预算，不能又给一轮完整预算；
                 # 注记同步重算，用户端秒数才对得上这一次实际发出的时刻。
                 retry_budget = max(
                     0.0, REPLY_SLA_SECONDS - REPLY_TEXT_RESERVE_SECONDS
                     - (time.monotonic() - recv_monotonic))
-                if "recv_monotonic" in c:
-                    client_elapsed, latency_note = build_reply_latency(
-                        recv_monotonic, time.monotonic())
+                refresh_latency()          # 重试这一刻又过了几秒，注记/日志同步重算
                 ok_md, info_md, md_mode = qq_markdown.send_reply(
                     token, self.appid, self.api_base, kind, target_id, reply,
                     msg_id=mid_fallback, pngs=pngs, tail=tail, post=_api_post,
                     at_tag=at_tag, on_built=_capture_mk,
                     latency_note=latency_note, budget_seconds=retry_budget)
+            stage("Markdown通道结束", 结果=("成功" if ok_md else "失败"))
             if ok_md:
                 print(f"[official] 已回复 Markdown（{md_mode}）{kind} {target_id}",
                       file=sys.stderr)
                 flog(f"发送 Markdown 成功: {kind} {target_id} 模式={md_mode}")
-                log_reply_latency(recv_monotonic, "Markdown(%s)" % md_mode,
-                                  client_elapsed)
+                log_reply_latency(elapsed, "Markdown(%s)" % md_mode,
+                                  client_elapsed, lat_src)
+                life("回复", "已发送", 通道="Markdown", 模式=md_mode,
+                     msg_id=msg_id, 耗时秒=round(elapsed, 1), 基准=lat_src,
+                     开始时刻=start_clock)
                 trace_chain("已发送", "%s方式=Markdown(msg_type=2,%s) 目标=%s %s 模式=%s"
                             % (trace_tag, built.get("mode", md_mode), kind,
                                target_id, md_mode),
@@ -1791,6 +2169,7 @@ class OfficialBot:
         # ② 默认并进【同一条】图文混排消息（msg_type=7 + content）
         # 富媒体回退通道也要带响应时间：混排 content 末尾追加，纯图则让 content
         # 至少带这一行，保证「指令式 / @ 指令」每条回复用户端都看得到秒数。
+        refresh_latency()              # 富媒体通道发出前一刻重算
         mix_tail = None
         if pngs and mixed_message_enabled() and (tail or latency_note):
             mix_tail = (tail + latency_note) if tail else latency_note.strip()
@@ -1803,8 +2182,11 @@ class OfficialBot:
             print(f"[official] 已回复图片 {kind} {target_id}"
                   f"（{len(pngs)} 张，{way}）", file=sys.stderr)
             flog(f"发送图片成功: {kind} {target_id} 张数={len(pngs)} {way}")
-            log_reply_latency(recv_monotonic, "富媒体(msg_type=7)",
-                              client_elapsed)
+            log_reply_latency(elapsed, "富媒体(msg_type=7)",
+                              client_elapsed, lat_src)
+            life("回复", "已发送", 通道="富媒体", msg_id=msg_id,
+                 耗时秒=round(elapsed, 1), 基准=lat_src,
+                 开始时刻=start_clock)
             if (tail or latency_note) and not mixed:
                 # 混排被关掉 / 不被服务端支持：单独补一条文本，/w 指令不能丢，
                 # 响应时间也并进这一条里发，不额外多一条消息。
@@ -1822,11 +2204,13 @@ class OfficialBot:
                         raw=mix_tail if mix_tail is not None else "(纯图，无文字)")
             return
         # 图片没发成：退回完整文本；tail（/w 指令）并回正文一起发，不能丢
+        refresh_latency()              # 文本通道发出前一刻重算
         text_out = str(reply) + latency_note
         if tail:
             text_out = (text_out + "\n\n" + tail) if text_out.strip() else tail
         flog(f"handler 返回回复（前80字）: {text_out[:80]!r}")
         ok, info = _send_text(text_out)
+        stage("文本通道结束", 结果=("成功" if ok else "失败"))
         if not ok:
             print(f"[official] 发送失败: {info}", file=sys.stderr)
             # 明确标记「用户没收到」：QQ 侧频控/权限/网络全失败时用户看不到任何东西，
@@ -1835,8 +2219,11 @@ class OfficialBot:
         else:
             print(f"[official] 已回复 {kind} {target_id}", file=sys.stderr)
             flog(f"发送成功: {kind} {target_id}")
-            log_reply_latency(recv_monotonic, "文本(msg_type=0)",
-                              client_elapsed)
+            log_reply_latency(elapsed, "文本(msg_type=0)",
+                              client_elapsed, lat_src)
+            life("回复", "已发送", 通道="文本", msg_id=msg_id,
+                 耗时秒=round(elapsed, 1), 基准=lat_src,
+                 开始时刻=start_clock)
             trace_chain("已发送", "%s方式=文本(msg_type=0) 目标=%s %s"
                         % (trace_tag, kind, target_id), raw=text_out)
 

@@ -12,7 +12,7 @@ ws_monitor.py — 世界状态监控推送（事件主推 + 周期兜底 + 被�
   - 【周期】其余栏目按内容变化推送，签名会剔除倒计时，倒计时跳动不再刷屏；
   - 【会话开关】群里直接发「活动=开启」「警报=关闭」即可改本会话的主推范围，
     不用改配置、不用重启；设置存到 data/ws_switches.json，重启自动恢复。
-  - 后台线程每 worldstate.WS_PUSH_SECONDS 秒检查一次，先走【主动发送】；
+  - 后台线程按【最早到期时间】唤醒（不再固定每 10 秒轮询），先走【主动发送】；
   - 主动发送失败（官方机器人未开通主动消息配额时必然失败：40034105 无权限），
     就把这条内容存进 pending；等这个会话里【有人发消息】时，由 qq_common
     随回复一起带出去（被动通道有 5 分钟窗口，一定能发）。
@@ -53,6 +53,13 @@ import wm
 import worldstate as ws
 
 
+def _num(name, default):
+    try:
+        return float(os.environ.get(name) or default)
+    except (TypeError, ValueError):
+        return float(default)
+
+
 HERE = Path(__file__).resolve().parent
 DEFAULT_SWITCH_FILE = HERE / "data" / "ws_switches.json"
 LAST_SENT_FILE = HERE / "data" / "ws_last_sent.json"   # 按栏目去重记录（落盘，防重启重发）
@@ -86,6 +93,15 @@ _probe_until = {}                    # (channel, target_id) -> 下次允许尝�
 _lock = threading.RLock()
 _push_thread = None
 _stop = threading.Event()
+# 订阅集（增/删/改栏目）变化时置位，用来打断推送线程的「到期长睡」，
+# 让它立刻重算「全局最早到期」。否则用户中途加一个更短到期的监控项时，
+# 线程会一直睡到旧的长 sleep 结束，新最短项迟迟不接管（用户反馈的漏洞）。
+_wake = threading.Event()
+
+
+def _signal_subscription_change():
+    """通知推送线程：监控集变了，提前唤醒重算全局最早到期。"""
+    _wake.set()
 # 正在处理的「用户查询」计数：>0 时推送线程让行（用户查询优先，推送才排队）。
 _query_depth = [0]
 
@@ -97,12 +113,108 @@ PRIORITY_DEFAULT = ""
 # 倒计时标准化：3天4小时5分 / 2小时30分10秒 / 5分30秒 / 30秒 一律换成 <T>
 _DURATION = re.compile(r"(?:\d+(?:天|小时|分|秒)){1,4}")
 
+# ---------------- 到期驱动唤醒（替代固定节拍轮询） ----------------
+# 用户需求：主推按条目【到期时间】唤醒，而不是每 10 秒轮询一遍世界状态；
+# 唤醒后比较各会话条目数是否回到基线，没回到就按 30 秒节奏复查一次。
+# 注意：这只优化「进程在线」时的 API 用量与推送时机；手机未插电被 Doze 冻结时
+# 整个进程不调度，到期 sleep 同样不跑——根治仍是插电（见维护文档）。
+WS_EXPIRY_WAKE_CAP = _num("WS_EXPIRY_WAKE_CAP", 1800)   # 单次 sleep 安全上限（秒），防只有长到期条目时睡几天
+WS_SETTLE_INTERVAL = _num("WS_SETTLE_INTERVAL", 30)     # 条目数未稳时复查间隔（秒）
+WS_SETTLE_MAX_RETRIES = int(_num("WS_SETTLE_MAX_RETRIES", 4))  # 复查上限，防数量永远不回基线时死循环
 
-def _num(name, default):
+# 各栏目在 worldstate.state 里的原始数据键 → 用来抽 expiry。
+# 只覆盖带明确到期时间的栏目；其余（长时间稳定 / 无到期）不参与唤醒节拍，
+# 靠被其它栏目唤醒时一并检查，或被下面的安全上限兜底。
+_STATE_EXPIRY_KEYS = {
+    "alerts": "alerts", "events": "events", "fissures": "fissures",
+    "steel": "steelPath", "sortie": "sortie", "arbitration": "arbitration",
+    "invasions": "invasions", "nightwave": "nightwave", "voidtrader": "voidtrader",
+    "daily": "dailyDeals", "varzia": "varzia", "tenet": "tenet", "coda": "coda",
+    "bounty": "bounties", "bountyrot": "bounties", "circuit": "circuit",
+    "cycles": "cycles", "cetus": "cycles", "vallis": "cycles",
+    "cambion": "cycles", "duviri": "cycles", "zariman": "cycles",
+    "upgrades": "upgrades", "news": "news",
+    "outpost": "outpost", "syndicate": "syndicate", "construction": "construction",
+}
+
+
+def _expiries_from(value):
+    """从 state 里某个栏目的原始值中抽所有 expiry（绝对秒）。结构多样，统一兜底。"""
+    out = []
+    if isinstance(value, dict):
+        e = value.get("expiry")
+        if isinstance(e, (int, float)) and e > 0:
+            out.append(float(e))
+        for v in value.values():
+            if isinstance(v, dict):
+                e2 = v.get("expiry")
+                if isinstance(e2, (int, float)) and e2 > 0:
+                    out.append(float(e2))
+    elif isinstance(value, list):
+        for it in value:
+            if isinstance(it, dict):
+                e = it.get("expiry")
+                if isinstance(e, (int, float)) and e > 0:
+                    out.append(float(e))
+    return out
+
+
+def _monitored_sessions():
+    """返回需要推送的所有会话键（含只有开关没注册表的）。"""
+    with _lock:
+        return sorted(set(_monitors) |
+                     {k for k, sw in _switches.items() if any(sw.values())})
+
+
+def _compute_wake_seconds():
+    """下次唤醒前 sleep 的秒数：取所有监控条目里最早的到期时间距现在。
+    算不出（无数据 / 异常）返回 None → 调用方退化回原 10 秒节拍。
+    """
     try:
-        return float(os.environ.get(name) or default)
-    except (TypeError, ValueError):
-        return float(default)
+        state = ws.ensure_fresh()
+        if not state:
+            return None
+        soonest = None
+        for key in _monitored_sessions():
+            types = effective_types(key, _monitors.get(key))
+            for t in types:
+                sk = _STATE_EXPIRY_KEYS.get(t)
+                if not sk:
+                    continue
+                for e in _expiries_from(state.get(sk)):
+                    if soonest is None or e < soonest:
+                        soonest = e
+        if soonest is None:
+            return None
+        return max(0.0, soonest - time.time())
+    except Exception as e:
+        _flog("计算到期唤醒失败（退化原节拍）: %s" % e)
+        return None
+
+
+def _session_item_count(state, key):
+    """本会话当前监控条目总数（各栏目条目集合长度之和），用于「数量回到基线」判断。"""
+    types = effective_types(key, _monitors.get(key))
+    n = 0
+    for t in types:
+        keys = _event_keys(state, t, key)
+        if keys:
+            n += len(keys)
+    return n
+
+
+def _all_session_counts(state):
+    """所有会话的 (key, 条目数) 快照，用于比较唤醒前后是否「回到原数量」。"""
+    return tuple((k, _session_item_count(state, k)) for k in _monitored_sessions())
+
+
+def _subscription_signature():
+    """监控集指纹：哪些会话、各订阅了哪些类型。用于检测用户中途取消/新增监控，
+    以便重新标定 settle 基线（见 _push_loop）。订阅不变则指纹不变。"""
+    with _lock:
+        return tuple(sorted(
+            (k, tuple(sorted(effective_types(k, _monitors.get(k)))))
+            for k in _monitored_sessions()))
 
 
 # ---------------- 用户查询优先：查询在处理时，推送让行 ----------------
@@ -273,6 +385,7 @@ def load_switches():
     if data:
         ws.ensure_active()
         _ensure_push_thread()
+        _signal_subscription_change()   # 启动时恢复了监控 → 提前重算全局最早到期
     return len(data)
 
 
@@ -349,6 +462,7 @@ def set_switch(channel, target_id, types, on):
     if on:
         ws.ensure_active()
         _ensure_push_thread()
+    _signal_subscription_change()     # 增/删栏目 → 提前重算全局最早到期
     return todo
 
 
@@ -874,6 +988,22 @@ def _flog(msg):
             pass
 
 
+def _life(event, **kv):
+    """动作：写一条【推送线程生命周期】日志，与 qq_official.life 同格式同前缀。
+
+    不加 _flog 的 "WS " 前缀，保证 [LIFE] 开头的行能被统一 grep；事后看日志
+    就能分清「推送线程有没有按期醒来 / 有没有真的发出」与网关接收线程的问题。
+    """
+    hook = getattr(wm, "LOG_HOOK", None)
+    if hook:
+        parts = " ".join("%s=%s" % (k, v) for k, v in sorted(kv.items()))
+        try:
+            hook("[LIFE] 线程=推送 事件=%s%s"
+                 % (event, (" | " + parts) if parts else ""))
+        except Exception:
+            pass
+
+
 def _save_last_sent():
     """把按栏目去重记录落盘（原子写），重启后能续上，避免把稳定内容再刷一遍。"""
     try:
@@ -970,6 +1100,7 @@ def start_monitor(channel, target_id, types, filters=None, at_user=None):
             _save_at_users()
     ws.ensure_active()               # 拉起世界状态后台刷新
     _ensure_push_thread()
+    _signal_subscription_change()    # 新增监控 → 提前重算全局最早到期
 
 
 def stop_monitor(channel, target_id, types=None, user=None, everyone=False):
@@ -1008,6 +1139,7 @@ def stop_monitor(channel, target_id, types=None, user=None, everyone=False):
         if changed:
             _save_last_sent()        # 把「已移除该会话」的去重记录落盘
             _save_seen_priority()    # 主推基线同步落盘，别让重启又「恢复」已停的会话
+            _signal_subscription_change()   # 停监控 → 提前重算全局最早到期
         return changed
 
     with _lock:
@@ -1124,6 +1256,7 @@ def auto_start_priority(groups):
         _save_subs()
         ws.ensure_active()
         _ensure_push_thread()
+        _signal_subscription_change()   # 自动注册主推 → 提前重算全局最早到期
     return changed
 
 
@@ -1474,16 +1607,83 @@ def _ensure_push_thread():
         t = threading.Thread(target=_push_loop, daemon=True, name="ws-push")
         _push_thread = t
         t.start()
+        _life("线程启动", tid=t.name)
 
 
 def _push_loop():
+    """到期驱动推送线程：sleep 到最早到期 → 推送 → 数量回到基线则每 30 秒复查。
+
+    唤醒节拍由「全局最早到期条目」决定，不再固定每 10 秒轮询，省 API 且推送
+    时机与数据变化对齐。WS 实时监听（收 @ 消息）不在此线程，保持原样。
+
+    复查循环（用户要求）：
+      - 以 30 秒间隔反复查询用户所需数据、更新缓存并发送；
+      - 各会话条目总数回到唤醒时基线（或用户中途取消后重标定的新基线）即结束；
+      - 用户中途取消/新增监控 → 旧基线失效，按当前实际监控集重标定后再比较；
+      - WS_SETTLE_MAX_RETRIES 上限兜底（防数量永远不回基线时死循环）。
+    """
+    _life("线程进入", tid=threading.current_thread().name)
+    round_no = 0
     while not _stop.is_set():
-        if _stop.wait(ws.WS_PUSH_SECONDS):
+        round_no += 1
+        wake = _compute_wake_seconds()
+        if wake is None:
+            wake = ws.WS_PUSH_SECONDS          # 没数据可算时退化回原节拍
+        wake = min(wake, WS_EXPIRY_WAKE_CAP)   # 安全上限：避免极端长睡
+        _life("进入休眠", 轮次=round_no, 休眠秒=round(wake, 1))
+        # _wake 由「订阅变更」置位，用来打断到期长睡；醒来后重算「全局最早到期」，
+        # 不沿用旧的较长 sleep —— 保证最新最短到期项能立即接管唤醒节拍，而不是傻等
+        # 旧的长 sleep 跑完（用户反馈：新增更短到期监控时，应先结束旧的、跑最短的）。
+        # 关机由 _stop 控制（while 条件已判断）；这里 _wake.wait 超时即自然醒来推送。
+        _wake.wait(wake)                       # 被打断（返回 True）或自然超时（返回 False）
+        if _stop.is_set():
             break
+        if _wake.is_set():
+            _wake.clear()
+            _life("订阅变更打断", 轮次=round_no, 处理="重算全局最早到期")
+            continue                           # 订阅变了 → 重算全局最早到期再睡
+        _life("到期唤醒", 轮次=round_no)
         try:
-            push_once()
-        except Exception:
-            pass          # 单轮异常不终止推送线程
+            sub_sig = _subscription_signature()
+            state0 = ws.ensure_fresh()
+            if state0 is None:
+                _life("跳过本轮", 轮次=round_no, 原因="世界状态为空")
+                continue
+            baseline = _all_session_counts(state0)
+            _life("推送开始", 轮次=round_no, 会话数=len(baseline))
+            push_once()                        # 唤醒即先推一轮（查询+更新缓存+发送）
+            # 反复以 30 秒间隔查询用户数据、更新缓存并发送；数量回到基线即结束
+            settle_no = 0
+            for _ in range(WS_SETTLE_MAX_RETRIES):
+                if _stop.wait(WS_SETTLE_INTERVAL):
+                    _life("线程退出", 轮次=round_no, 原因="复查期间收到停止信号")
+                    return
+                settle_no += 1
+                st = ws.ensure_fresh()
+                if st is None:
+                    break
+                # 用户中途取消/新增监控 → 旧基线失效，按当前实际监控集重标定后再比
+                if _subscription_signature() != sub_sig:
+                    sub_sig = _subscription_signature()
+                    baseline = _all_session_counts(st)
+                    _life("订阅变更重标定", 轮次=round_no, 复查=settle_no,
+                         新基线会话数=len(baseline))
+                    push_once()
+                    continue
+                push_once()
+                if _all_session_counts(st) == baseline:
+                    _life("复查结束", 轮次=round_no, 复查次数=settle_no,
+                         原因="条目数回到基线")
+                    break
+            else:
+                _life("复查结束", 轮次=round_no, 复查次数=settle_no,
+                     原因="达到复查上限")
+            _life("推送结束", 轮次=round_no)
+        except Exception as e:
+            _life("异常", 轮次=round_no,
+                 原因=("%s: %s" % (type(e).__name__, str(e)[:120])))
+            # 单轮异常不终止推送线程
+    _life("线程退出", 轮次=round_no, 原因="停止信号或循环结束")
 
 
 def push_once():
