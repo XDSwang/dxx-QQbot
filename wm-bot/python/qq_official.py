@@ -589,24 +589,30 @@ TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken"
 # 全都在这一位里，免 @ / 主动发言是群资料页开关，不需要改 intents。
 DEFAULT_INTENTS = 33554432
 
-# BLE App 唤醒接口：与 ble_adv_app/AdvService 的本地监听端口保持一致。
-# 属于自有机接口，不受同域名访问节流限制（通用规范 1.8 例外）。
-BLE_WAKE_HOST = "127.0.0.1"
-BLE_WAKE_PORT = 9876
-BLE_WAKE_TIMEOUT_SECONDS = 3
-BLE_WAKE_DELAY_SECONDS = 10
-BLE_WAKE_MIN_GAP_SECONDS = 30
-# 预挂：在线时周期性续推同一个短闹钟；进程被冻结后不再续推，已挂闹钟到点触发。
-# 延时必须大于预挂周期，否则闹钟会在两次预挂之间先触发，失去「死亡开关」语义。
-BLE_WAKE_PREARM_GAP_SECONDS = 120
-BLE_WAKE_PREARM_DELAY_SECONDS = 180
 OFFLINE_NOTICE_MIN_GAP_SECONDS = 300
+
+# 断线救援：会话空窗偏大时，请本机亮屏 App 亮屏+点击一次，把被冻的 QQ 心跳唤回。
+# 目标端就是本机 127.0.0.1（自有接口，不受同域名 3~5s 节流限制）；端口与 bleadv 的亮屏服务对齐。
+RESCUE_HOST = "127.0.0.1"
+RESCUE_PORT = 9877
+RESCUE_COMMAND = "RESCUE"
+RESCUE_TIMEOUT_SECONDS = 2
+RESCUE_MIN_GAP_SECONDS = 60
+RESCUE_FLAG = "WM_QQ_RESCUE"
+# 救援后复查：等 N 秒看本次会话有没有再断，判定写日志供次日判读（默认开）
+RESCUE_VERIFY_DELAY_SECONDS = 30
+RESCUE_VERIFY_FLAG = "WM_QQ_RESCUE_VERIFY"
+# 救援补发：复查判未稳住后，再等 N 秒补发一次（复查本身已等30秒，一轮约60秒）
+RESCUE_RELAY_WAIT_SECONDS = 30
 
 # 主动推送失败日志的节流时间戳（只影响日志，不影响逻辑）
 _active_fail_at = [0.0]
-# 两个辅助能力的节流时间戳：只挡重复广播 / 重复闹钟，不参与消息主链路
-_ble_wake_last_at = [0.0]
+# 离线提示的节流时间戳：只挡重复广播，不参与消息主链路
 _offline_notice_last_at = [0.0]
+# 断线救援的节流时间戳：只挡连续断线时的重复触发，不参与消息主链路
+_rescue_last_at = [0.0]
+# 断线救援补发循环的运行标志：防多个断线事件并发起多个循环狂点（用户选"补发至稳住"）
+_rescue_loop_running = [False]
 
 
 # ---------------- 鉴权：access_token 获取与刷新 ----------------
@@ -717,60 +723,6 @@ def broadcast_to_groups(appid, secret, api_base, groups, text, kind="group"):
     return sent, failed
 
 
-def request_ble_wakeup(delay_seconds=BLE_WAKE_DELAY_SECONDS):
-    """向本机 BLE App 请求挂一次短闹钟，借系统唤醒缩短 WS 断线空窗。
-
-    参数：delay_seconds —— 闹钟延时秒数（App 侧会夹到 5~300 秒）。
-    返回：True 表示已送达并挂上；False 表示开关关闭 / 冷却期 / 连接失败。
-    副作用：向 127.0.0.1:9876 发一条 "seq WAKE <delay>" 并读回执、写流程日志；
-            本地失败只记日志、不抛异常，绝不阻断重连。
-    前置条件：由断线分支或在线预挂循环调用；同一进程 30 秒内最多发一次。
-    """
-    if not bot_config.flag("WM_BLE_WAKE", True):
-        return False
-    now = time.time()
-    if now - _ble_wake_last_at[0] < BLE_WAKE_MIN_GAP_SECONDS:
-        flog("BLE 唤醒请求跳过（冷却期内）")
-        return False
-    _ble_wake_last_at[0] = now
-    seq = int(time.time() * 1000)
-    line = "%d WAKE %d\n" % (seq, delay_seconds)
-    sock = None
-    try:
-        sock = socket.create_connection((BLE_WAKE_HOST, BLE_WAKE_PORT),
-                                        timeout=BLE_WAKE_TIMEOUT_SECONDS)
-        sock.settimeout(BLE_WAKE_TIMEOUT_SECONDS)
-        sock.sendall(line.encode("utf-8"))
-        reply = sock.recv(256).decode("utf-8", "replace").strip()
-        flog("BLE 唤醒请求成功 reply=%s" % reply)
-        return True
-    except Exception as exc:
-        flog("BLE 唤醒请求失败 %s: %s" % (type(exc).__name__, exc))
-        return False
-    finally:
-        if sock is not None:
-            try:
-                sock.close()
-            except Exception:
-                pass
-
-
-def prearm_ble_wake_loop(stop_event):
-    """在线时周期性续推 BLE 短闹钟，进程冻结后靠系统持有的闹钟唤醒。
-
-    参数：stop_event —— 进程停止事件，置位后循环立即退出。
-    返回：无。
-    副作用：启动即发一次、其后每 BLE_WAKE_PREARM_GAP_SECONDS 秒发一次本地
-            WAKE 命令并写流程日志；不持有文件 / socket 等长生命周期资源。
-    前置条件：调用方已确认 WM_BLE_WAKE 开关打开；同一个进程只启动一条本循环。
-    """
-    # App 侧同一 requestCode 用 FLAG_UPDATE_CURRENT，重复预挂只会顺延同一个闹钟：
-    # 进程活着就一直不触发，冻结后没人续推，最后一次挂的闹钟才到点唤醒系统。
-    request_ble_wakeup(BLE_WAKE_PREARM_DELAY_SECONDS)
-    while not stop_event.wait(BLE_WAKE_PREARM_GAP_SECONDS):
-        request_ble_wakeup(BLE_WAKE_PREARM_DELAY_SECONDS)
-
-
 def send_offline_notice(appid, secret, api_base, gap_seconds):
     """重连成功后给授权群发一条纯文字离线提示，告知断线期 @ 已被丢弃需重发。
 
@@ -802,6 +754,127 @@ def send_offline_notice(appid, secret, api_base, gap_seconds):
     except Exception as exc:
         flog("离线提示异常 %s: %s" % (type(exc).__name__, exc))
         return 0, 1
+
+
+def send_rescue_once(gap_seconds):
+    """动作：向本机亮屏 App 发一条 RESCUE 指令（亮屏+点击一次），不做节流判断。
+
+    参数：gap_seconds —— 本次会话建立前实测的断线空窗秒数（只用于日志）。
+    返回：True 表示指令已送达本机端口；False 表示连接失败。
+    副作用：向 127.0.0.1:9877 发一条 RESCUE 指令（本机自有接口）、写流程日志；
+            任何异常只记日志，不抛回网关读循环。节流由调用方负责（首次走 request_screen_rescue、
+            补发走循环内的时间控制），本动作层不重复判断。
+    """
+    try:
+        with socket.create_connection((RESCUE_HOST, RESCUE_PORT), timeout=RESCUE_TIMEOUT_SECONDS) as sock:
+            seq = int(time.time() * 1000)
+            sock.sendall(("%d %s\n" % (seq, RESCUE_COMMAND)).encode())
+            reply = sock.recv(256).decode("utf-8", "ignore").strip()
+        flog("断线救援已发送 gap=%.1fs 回执=%s" % (gap_seconds, reply[:120]))
+        return True
+    except Exception as exc:
+        flog("断线救援连接失败 %s: %s" % (type(exc).__name__, exc))
+        return False
+
+
+def request_screen_rescue(gap_seconds):
+    """动作：首次断线救援——查开关 + 60秒节流后，调 send_rescue_once 发一次。
+
+    参数：gap_seconds —— 本次会话建立前实测的断线空窗秒数（只用于日志与节流判断）。
+    返回：True 表示指令已送达本机端口；False 表示开关关闭 / 冷却期内 / 连接失败。
+    副作用：更新节流时间戳、写流程日志；补发不经过本函数（不受冷却限制，节奏由循环控制）。
+    前置条件：只在空窗 > 20 秒时调用；开关 WM_QQ_RESCUE 默认开，60 秒内最多触发一次。
+    """
+    if not bot_config.flag(RESCUE_FLAG, True):
+        return False
+    now = time.time()
+    if now - _rescue_last_at[0] < RESCUE_MIN_GAP_SECONDS:
+        flog("断线救援跳过（冷却期内）gap=%.1fs" % gap_seconds)
+        return False
+    _rescue_last_at[0] = now
+    return send_rescue_once(gap_seconds)
+
+
+def verify_rescue_result(bot_client, session_started_at, gap_seconds):
+    """动作：救援指令发出后等待30秒，复查本次QQ会话有没有再次断线，判定写成可 grep 的日志。
+
+    参数：
+      bot_client —— QQ 网关客户端实例，只读它的 _session_started_at / _session_ended_at 会话状态；
+      session_started_at —— 发救援时本次会话的建立时刻（墙钟），作为比对基线；
+      gap_seconds —— 触发救援的断线空窗秒数，只用于日志。
+    返回：无。副作用：阻塞约30秒（须在 daemon 线程内调用）、写一条流程日志；异常只记日志不外抛。
+    前置条件：仅在救援指令已成功送达后调用；复查线程自身被冻结时，日志的「复查延迟秒」会明显偏大。
+    判据：会话起始时刻 > 基线+0.5 或会话结束时刻 > 基线 => 期间又断线（救援未稳住）；否则稳住。
+    """
+    if not bot_config.flag(RESCUE_VERIFY_FLAG, True):
+        return
+    time.sleep(RESCUE_VERIFY_DELAY_SECONDS)
+    try:
+        check_at = time.time()
+        started_at = getattr(bot_client, "_session_started_at", 0.0)
+        ended_at = getattr(bot_client, "_session_ended_at", 0.0)
+        restarted = started_at > session_started_at + 0.5
+        ended_after = ended_at > session_started_at
+        relapsed = restarted or ended_after
+        life("断线救援", "救援复查",
+             触发空窗秒=round(gap_seconds, 1),
+             等待秒=RESCUE_VERIFY_DELAY_SECONDS,
+             复查延迟秒=round(check_at - session_started_at - RESCUE_VERIFY_DELAY_SECONDS, 1),
+             会话重建="是" if restarted else "否",
+             会话结束="是" if ended_after else "否",
+             判定=("未稳住(30秒内又断线)" if relapsed else "稳住(30秒内未再断)"))
+        return relapsed
+    except Exception as exc:
+        flog("救援复查异常 %s: %s" % (type(exc).__name__, exc))
+        return None
+
+
+def rescue_and_verify(bot_client, session_started_at, gap_seconds):
+    """组合：首次发救援→等30秒复查→未稳住则补发，循环到稳住/开关关/异常为止。
+
+    参数：
+      bot_client —— QQ 网关客户端实例，供复查读取会话状态；
+      session_started_at —— 发救援时本次会话的建立时刻，作为首轮复查基线；
+      gap_seconds —— 触发救援的断线空窗秒数，只用于日志。
+    返回：无。副作用：调 request_screen_rescue 首发 + send_rescue_once 补发（本机 TCP）、
+          verify_rescue_result（阻塞约30秒+写日志）；整体在 daemon 后台线程运行，不堵网关读循环。
+    补发规则：判"未稳住"→基线推进到复查时读到的最新会话时刻（否则历史断线会留下旧的 started_at，
+              导致永远判未稳住）→等30秒→补发一次→再复查，直到"稳住"或复查异常(None)为止。
+    防重入：_rescue_loop_running 置位，避免多个断线事件并发起多个循环同时狂点；finally 兜底清零。
+    退出条件（用户选"补发至稳住"，不设次数上限；由规范 1.1 用户明确选择的动作）：
+          稳住 / 复查异常 / 救援总开关 WM_QQ_RESCUE 关闭 / 补发指令连接失败。
+    """
+    if _rescue_loop_running[0]:
+        flog("断线救援循环跳过（已有循环在运行）")
+        return
+    _rescue_loop_running[0] = True
+    try:
+        if not request_screen_rescue(gap_seconds):
+            return
+        baseline = session_started_at
+        relay_round = 0
+        while True:
+            relapsed = verify_rescue_result(bot_client, baseline, gap_seconds)
+            if relapsed is not True:  # False=稳住 / None=复查异常或开关关闭 → 停止补发
+                life("断线救援", "救援循环结束", 轮次=relay_round,
+                     判定=("稳住" if relapsed is False else "复查异常停止"))
+                return
+            if not bot_config.flag(RESCUE_FLAG, True):
+                life("断线救援", "救援循环结束", 轮次=relay_round, 判定="救援开关关闭停止")
+                return
+            # 基线推进：用复查时读到的最新会话时刻，避免旧的 started_at 让下一轮仍判未稳住
+            fresh_started = getattr(bot_client, "_session_started_at", 0.0)
+            if fresh_started > baseline + 0.5:
+                baseline = fresh_started
+            time.sleep(RESCUE_RELAY_WAIT_SECONDS)
+            ok = send_rescue_once(gap_seconds)
+            relay_round += 1
+            life("断线救援", "救援补发", 轮次=relay_round,
+                 判定=("已发送" if ok else "连接失败停止"), 触发空窗秒=round(gap_seconds, 1))
+            if not ok:
+                return
+    finally:
+        _rescue_loop_running[0] = False
 
 
 # ---------------- 发图片（富媒体：先上传拿 file_info，再 msg_type=7） ----------------
@@ -1253,11 +1326,6 @@ class OfficialBot:
         # 有这行但一直没有「收到」= 网关没推事件，两者一眼分开。
         trace_chain("连接", "进程已启动，进入 run_forever（准备连接网关）")
         life("网关接收", "启动", tid=threading.current_thread().name)
-        # 预挂与网关读循环解耦：读循环卡住 / 断线时仍持续续推未到期闹钟。
-        if bot_config.flag("WM_BLE_WAKE", True):
-            threading.Thread(target=prearm_ble_wake_loop,
-                             args=(self._stop,), daemon=True,
-                             name="ble-wake-prearm").start()
         round_no = 0
         try:
             while not self._stop.is_set():
@@ -1270,11 +1338,6 @@ class OfficialBot:
                     life("网关接收", "异常", 轮次=round_no,
                          原因=("%s: %s" % (type(e).__name__, str(e)[:120])))
                     trace_chain("连接", "连接异常，准备重连: %s" % str(e)[:200])
-                # 断线瞬间进程还活着（上面这条日志能写出来就是证据），趁此刻请
-                # BLE App 挂一次短闹钟：系统唤醒有机会让被冻结的重连等待恢复调度。
-                # 失败只记日志，绝不阻断重连。
-                if not self._stop.is_set():
-                    request_ble_wakeup()
                 # 代码只等 5 秒就重连；若日志里「重连等待」到下次「会话建立」
                 # 相隔几分钟，那是进程被 Doze 冻结没被调度，不是重连间隔太大。
                 life("网关接收", "重连等待", 轮次=round_no, 等待秒=5)
@@ -1324,6 +1387,11 @@ class OfficialBot:
             threading.Thread(target=send_offline_notice,
                              args=(self.appid, self.secret, self.api_base, gap),
                              daemon=True).start()
+            # 断线救援：请本机亮屏 App 亮屏+点击一次，唤回可能被冻的心跳线程；
+            # 送达后等30秒复查会话是否又断，判定写日志供次日判读。
+            # 独立后台线程（2s 本机连接 + 30s 复查），与离线提示互不阻塞。
+            threading.Thread(target=rescue_and_verify,
+                             args=(self, now, gap), daemon=True).start()
         self._session_started_at = now
         self._last_frame_at = now
         self._last_ack_at = now
