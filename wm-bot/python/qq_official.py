@@ -710,16 +710,17 @@ RESCUE_TIMEOUT_SECONDS = 2
 RESCUE_MIN_GAP_SECONDS = 60
 RESCUE_FLAG = "WM_QQ_RESCUE"
 # 救援后复查：发一次亮屏后等 N 秒看本次会话有没有再断，判定写日志供次日判读（默认开）
-# 11-18 曾用 10 秒、11-19 曾用 15 秒复查——但会话本身能活 60~101 秒，短复查几乎必然判「稳住」，
-# 大空窗被吞、群里收不到提示。11-20 用户定「确认救不活才发群」：复查窗口必须覆盖一个完整
-# 会话周期（60 秒踢线 + 心跳余量），取 90 秒——撑过 90 秒没断=真救活（不发群），
-# 90 秒内又断=没救活（补发 LAUNCH 再复查，仍不行才发群）。日志文案用本常量动态生成。
-RESCUE_VERIFY_DELAY_SECONDS = 90
+# 11-20 用户定「确认救不活才发群」，复查间隔按用户要求取 15 秒：亮屏+解锁后每 15 秒复查一次
+# 会话有没有再断，未稳住立即补发 LAUNCH 直启 Termux 再复查，撑满 RESCUE_MAX_SECONDS 仍不稳
+# 才判「救不活」发群；中途复查稳住则只记日志不发群。日志文案用本常量动态生成。
+# 沿革：11-18 用 10 秒、11-19 用 15 秒、11-20 一度改 90 秒（想覆盖 60~101 秒会话周期避免
+# 误判「稳住」），用户 11-20 再拍板改回 15 秒——靠多轮复查 + 150 秒总超时兜底，而非单轮长窗口。
+RESCUE_VERIFY_DELAY_SECONDS = 15
 RESCUE_VERIFY_FLAG = "WM_QQ_RESCUE_VERIFY"
 # 复查判未稳住后补发的等待：0=立即补发，节奏由上面的复查间隔控制
 RESCUE_RELAY_WAIT_SECONDS = 0
 # 从首发亮屏起累计超过该秒数仍不稳 → 写「救援不行」日志并判 need_notice=True（确认救不活才发群）。
-# 90 秒复查 ×2 轮约 180 秒，取 150 让第二轮复查结束时即可判定，不必等第三轮。
+# 15 秒复查可跑多轮，总超时固定 150 秒不变（用户 11-20 定）。
 RESCUE_MAX_SECONDS = 150
 
 # 主动推送失败日志的节流时间戳（只影响日志，不影响逻辑）
@@ -998,8 +999,8 @@ def verify_rescue_result(bot_client, session_started_at, gap_seconds):
     副作用：阻塞约 RESCUE_VERIFY_DELAY_SECONDS 秒（须在 daemon 线程内调用）、写一条流程日志；异常只记日志不外抛。
     前置条件：仅在救援指令已成功送达后调用；复查线程自身被冻结时，日志的「复查延迟秒」会明显偏大。
     判据：会话起始时刻 > 基线+0.5 或会话结束时刻 > 基线 => 期间又断线（救援未稳住）；否则稳住。
-    历史：11-19 曾用 15 秒复查，但会话能活 60~101 秒、15 秒内几乎不会断，误判「稳住」吞掉大空窗；
-          11-20 复查窗口拉到 90 秒覆盖一个会话周期，文案一律引用常量动态生成。
+    历史：复查间隔几经调整（11-18 10 秒 / 11-19 15 秒 / 11-20 一度 90 秒），用户 11-20 拍板定 15 秒；
+          配合多轮复查 + RESCUE_MAX_SECONDS 总超时兜底，文案一律引用常量动态生成。
     """
     if not bot_config.flag(RESCUE_VERIFY_FLAG, True):
         return
@@ -1026,7 +1027,7 @@ def verify_rescue_result(bot_client, session_started_at, gap_seconds):
 
 
 def rescue_and_verify(bot_client, session_started_at, gap_seconds):
-    """组合：首发亮屏+上滑解锁→每90秒复查→未稳住则补发直启Termux，累计150秒仍不行写失败日志后发群。
+    """组合：首发亮屏+上滑解锁→每RESCUE_VERIFY_DELAY_SECONDS秒复查→未稳住则补发直启Termux，累计RESCUE_MAX_SECONDS秒仍不行写失败日志后发群。
 
     11-19 用户定「优先上滑、不行就拉起 Termux」：首发第二条 UNLOCK（APP v38 屏幕门禁），
     复查判未稳住后补发第二条改 LAUNCH（Intent 直启 com.termux，不走手势、不依赖解锁）。
@@ -1036,7 +1037,7 @@ def rescue_and_verify(bot_client, session_started_at, gap_seconds):
       稳住 / 已有循环在处理 → False（救援起效或别处已处理，不发群，只记日志）；
       救援失败（超时/补发连接失败/复查异常）/ 未真正救援（开关关/冷却）→ True（才发群）。
     群里断线信息是最后手段：先亮屏+解锁+LAUNCH 自救，复查确认稳住就不打扰群。
-    复查窗口 90 秒覆盖 60~101 秒会话周期（11-19 的 15 秒太短会误判「稳住」吞掉大空窗）。
+    复查间隔按用户 11-20 拍板取 15 秒（多轮复查），总超时 RESCUE_MAX_SECONDS 秒兜底判「救不活」。
 
     参数：
       bot_client —— QQ 网关客户端实例，供复查读取会话状态；
@@ -1044,11 +1045,11 @@ def rescue_and_verify(bot_client, session_started_at, gap_seconds):
       gap_seconds —— 触发救援的断线空窗秒数，只用于日志。
     返回：need_notice（bool）——是否需要发群离线提示；语义见上。
     副作用：调 request_screen_rescue 首发 + send_rescue_once 补发（本机 TCP）、
-          verify_rescue_result（阻塞约90秒+写日志）、超时写「救援不行」日志；
+          verify_rescue_result（每轮阻塞 RESCUE_VERIFY_DELAY_SECONDS 秒+写日志）、超时写「救援不行」日志；
           每个判定分支都写流程日志；本函数自身不发群，发群由调用方
           rescue_then_offline_notice 依返回值决定。整体在 daemon 后台线程运行，不堵网关读循环。
     补发规则：判"未稳住"→基线推进到复查时读到的最新会话时刻（否则历史断线会留下旧的 started_at，
-              导致永远判未稳住）→立即补发一次→再复查。节奏由复查间隔控制（约90秒一轮）。
+              导致永远判未稳住）→立即补发一次→再复查。节奏由复查间隔控制（默认 15 秒一轮）。
     超时（11-20 用户定）：从首发成功起累计超过 RESCUE_MAX_SECONDS（150秒）仍未稳住 →
           写一条 `救援不行` 日志并判 need_notice=True（确认救不活，才发群）。
     防重入：_rescue_loop_running 置位，避免多个断线事件并发起多个循环同时反复亮屏；finally 兜底清零。
@@ -1106,10 +1107,10 @@ def rescue_then_offline_notice(bot_client, session_started_at, gap_seconds,
 
     11-20 用户拍板恢复到「确认救不活才发」：撤销 11-19 的「≥30 秒直接发群」分支。
     旧分支先发一次亮屏就立刻发群、既不复查也不等结果，导致群里反复收到「断线了」
-    （用户实测多次重复）。现统一走 rescue_and_verify——亮屏+解锁 → 等 90 秒复查 →
-    未稳住补发 LAUNCH 直启 Termux → 再复查 → 累计 150 秒仍不行才判 need_notice=True。
-    复查窗口 90 秒覆盖 60~101 秒的会话周期，避免 11-19 老问题（15 秒太短、把大空窗
-    误判成「稳住」吞掉）；救活了（复查稳住）就只记日志、不发群。
+    （用户实测多次重复）。现统一走 rescue_and_verify——亮屏+解锁 → 每 15 秒复查 →
+    未稳住补发 LAUNCH 直启 Termux → 再复查 → 累计 RESCUE_MAX_SECONDS 秒仍不行才判 need_notice=True。
+    复查间隔按用户 11-20 拍板取 15 秒（多轮复查 + 总超时兜底，不靠单轮长窗口）；
+    救活了（复查稳住）就只记日志、不发群。
 
     参数：
       bot_client —— QQ 网关客户端实例，供复查读取会话状态；
@@ -1640,7 +1641,7 @@ class OfficialBot:
             flog(f"⚠️ 断线空窗 {gap:.1f}s：此窗口内他人@/指令 QQ 不缓存、已丢失，"
                  f"需对方在连接恢复后重发（即「第一条没反应、第二条才成功」）")
             # 11-20 用户恢复「确认救不活才发群」：由 rescue_then_offline_notice 统一走
-            # 救援+复查（亮屏/解锁→等90秒→未稳住补发LAUNCH→再复查→150秒仍不行才发群），
+            # 救援+复查（亮屏/解锁→每15秒复查→未稳住补发LAUNCH→再复查→150秒仍不行才发群），
             # 救活了只记日志不发群。独立后台线程（救援可能阻塞约150秒），不堵刚握手的读循环。
             threading.Thread(target=rescue_then_offline_notice,
                              args=(self, now, gap, self.appid, self.secret, self.api_base),
