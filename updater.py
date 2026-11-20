@@ -1204,12 +1204,20 @@ def read_root_file(base, name, state_key="__global__"):
     return out if code == 0 else None
 
 
-def make_signal_store(cfg, service=None, chain=None):
+def make_signal_store(cfg, service=None, chain=None, offline=False):
     """更新判断统一走 GIT 双源拷贝：git fetch 两个私有库接口，比版本选最新。
 
     判断方式固定，旧配置里残留的任何信号源设置都会被忽略。
     chain 传入时，选中的接口同步成为数据后端活跃源。
+    offline=True 时用本地信号源（无 sync 方法、不 fetch、不写 error）：
+    私有库拉取关闭时走这条，gbase 恒 None、信号恒「不更新」，与公共库本地模式对称。
     """
+    if offline:
+        root = Path(cfg.get("UPDATER_LOCAL_DIR") or str(HERE / "remote"))
+        for part in ((service or "").strip().strip("/"),):
+            if part:
+                root = root / part
+        return LocalStore(root)
     return GitSignalStore(cfg, service, chain)
 
 

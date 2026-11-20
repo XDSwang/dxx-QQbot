@@ -12,6 +12,7 @@ qq_common.py — QQ 对接共享逻辑（与传输层无关）
   - make_handler(allowed_groups=None, allow_all=False) -> (text, ctx) -> str|None
 """
 from pathlib import Path
+import json
 import os
 import re
 import time
@@ -28,6 +29,17 @@ HERE = Path(__file__).resolve().parent
 #   - OneBot 方案：填普通 QQ 群号（整数）
 #   - 官方方案：填群 OpenID（字符串，如 "xxxxxxxx-yyyy"）
 DEFAULT_GROUPS_FILE = HERE / "data" / "groups.txt"
+
+# 群胡萝卜余额文件（JSON）：按群记录可用余额，>0 = 服务开启、0 = 关闭；
+# 群不在文件里 = 不受余额限制（向后兼容，不改变现有群行为）。
+# 改完即时生效（按 mtime+size 热加载），充值不必重启机器人。
+DEFAULT_CREDIT_FILE = HERE / "data" / "group_credit.json"
+# -1 表示不限：老群用这个，等价于永久开启、不参与充值。
+CREDIT_UNLIMITED = -1
+# 余额不足时回群里的一句提示；同一群 CREDIT_NOTICE_GAP_SECONDS 秒内最多提示一次，
+# 避免群友反复发指令时被同一句提示刷屏。
+CREDIT_DENY_REPLY = "本群服务未开通：胡萝卜余额不足，请联系群主充值后再试。"
+CREDIT_NOTICE_GAP_SECONDS = 600
 
 # 无斜杠首词触发（wm / zk / 紫卡 / 翻译，大小写不敏感）
 WORD_TRIGGERS = {"wm", "zk", "紫卡", "翻译", "translate", "trans"}
@@ -578,7 +590,79 @@ def _load_groups_cached(cache, groups_file):
     return allowed
 
 
-def make_handler(allowed_groups=None, allow_all=False, groups_file=None):
+def load_group_credit(path):
+    """读取群胡萝卜余额表，返回 {群标识: 余额(int)}。
+
+    参数：path —— JSON 文件路径（相对路径按脚本所在目录解析，与白名单同一套规则）。
+    返回：dict；文件不存在 / 不是合法 JSON / 结构不认识时返回 {}，
+         调用方按「群不受限」处理，不会因为余额文件坏掉就把所有群静默。
+    文件格式：{"群标识": {"carrots": 5, "note": "备注"}}，也接受简写 {"群标识": 5}。
+    """
+    credit = {}
+    p = resolve_path(path)
+    if not p.exists():
+        return credit
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, ValueError):
+        return credit
+    if not isinstance(raw, dict):
+        return credit
+    for gid, item in raw.items():
+        # 下划线开头的键是给写文件的人看的说明，不是群标识
+        if str(gid).startswith("_"):
+            continue
+        if isinstance(item, dict):
+            balance = item.get("carrots")
+        else:
+            balance = item
+        try:
+            credit[str(gid)] = int(balance)
+        except (TypeError, ValueError):
+            continue
+    return credit
+
+
+def _load_credit_cached(cache, credit_file):
+    """带 mtime+size 缓存地读取余额表（热加载）。
+
+    参数：cache —— 单元素列表 [(mtime_ns, size, dict)]，由调用方持有；
+         credit_file —— 余额文件路径。
+    返回：dict；文件没变就复用上次解析结果，读到一半被改写时保留上一份，
+         避免解析失败瞬间把所有群误判成关闭。
+    """
+    try:
+        p = resolve_path(credit_file)
+        st = p.stat()
+    except OSError:
+        cache[0] = (0, 0, None)
+        return {}
+    key = (st.st_mtime_ns, st.st_size)
+    if cache[0][2] is not None and cache[0][0] == key[0] and cache[0][1] == key[1]:
+        return cache[0][2]
+    credit = load_group_credit(credit_file)
+    if not credit and cache[0][2]:
+        # 解析结果为空但上一份有内容：多半是正在写，保留上一份
+        return cache[0][2]
+    cache[0] = (key[0], key[1], credit)
+    return credit
+
+
+def group_credit_allows(credit_map, group_id):
+    """判断该群余额是否允许服务。
+
+    参数：credit_map —— {群标识: 余额}，来自 load_group_credit；
+         group_id —— 当前群标识（字符串）。
+    返回：bool；群不在表里 = True（不受限），余额为 -1 或 >0 才放行，0/负值关闭。
+    """
+    if group_id not in credit_map:
+        return True
+    balance = credit_map[group_id]
+    return balance == CREDIT_UNLIMITED or balance > 0
+
+
+def make_handler(allowed_groups=None, allow_all=False, groups_file=None,
+                 credit_file=None):
     """
     返回一个 handler(text, ctx) -> str|None，供两种传输层共用。
 
@@ -588,6 +672,9 @@ def make_handler(allowed_groups=None, allow_all=False, groups_file=None):
       于静态 allowed_groups（传了 groups_file 就不再用静态 allowed_groups 判断）；
     - 正式运行传 groups_file（群 OpenID 逐行）且 allow_all=False：只有白名单内的群
       才回复，且需消息以 /wm 或 /zk 开头，避免刷屏。
+    - credit_file 给定时：白名单内的群再按该文件的胡萝卜余额判定——余额 -1 或 >0
+      才服务，0 关闭并回一句提示（同一群有冷却，不刷屏），群不在文件里 = 不受限。
+      同样带 mtime+size 热加载缓存，充值后即时生效，无需重启。
     私聊（channel != "group"）不受群白名单限制（一对一，无刷屏风险）。
 
     ctx 字段约定（两种传输层归一化后传入）：
@@ -604,6 +691,16 @@ def make_handler(allowed_groups=None, allow_all=False, groups_file=None):
             return _load_groups_cached(_gcache, groups_file)
         return allowed_groups
 
+    # 余额表同样热加载；_credit_notice_at 记「上次给这个群回余额提示的时刻」，
+    # 只为做提示冷却，不参与服务判定。
+    _ccache = [(0, 0, None)]
+    _credit_notice_at = {}
+
+    def _credit_allows(gid):
+        if not credit_file:
+            return True
+        return group_credit_allows(_load_credit_cached(_ccache, credit_file), gid)
+
 
     def handler(text, ctx=None):
         ctx = ctx or {}
@@ -615,6 +712,13 @@ def make_handler(allowed_groups=None, allow_all=False, groups_file=None):
             if not allow_all and cur is not None and gid not in cur:
                 # 白名单外的群：严格静默，不回复、不打印任何提示；
                 # 不自动写入 groups.txt（否则等于监控所有群，违反"只监控白名单群"的铁律）。
+                return None
+            if not allow_all and not _credit_allows(gid):
+                # 余额不足：同一群冷却期内只提示一次，其余静默，避免被同一句刷屏
+                now = time.time()
+                if now - _credit_notice_at.get(gid, 0.0) >= CREDIT_NOTICE_GAP_SECONDS:
+                    _credit_notice_at[gid] = now
+                    return CREDIT_DENY_REPLY
                 return None
         # 先兜底剥掉开头残留的 @ 标记（CQ 码 / <@!id> / 明文 "@昵称"）：
         # 有的实现不单发 at 段而是把 @ 混进正文，不剥就会让 dxx  前缀匹配失败。

@@ -17,6 +17,7 @@ import atexit
 import hashlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -28,6 +29,9 @@ import updater
 HERE = Path(__file__).resolve().parent          # 仓库根（公共仓库本体）
 CFG_FILE = HERE / "update.cfg"
 SERVICES_FILE = HERE / "services.json"
+# 日志清理每天只做一次：这里记「上次清理的日期」，跨天才会再跑（run.py 重启读回同一份，不会重复清）
+LOG_CLEAN_DAY_FILE = HERE / "data" / "log_clean_day.txt"
+LOG_CLEAN_CHECK_EVERY = 30       # 每 30 轮（默认 10 秒/轮 ≈ 5 分钟）看一次是否跨天
 
 # 广播功能（更新前后通知授权群）由 _broadcast_update 懒导入 wm-bot 的 qq_official；
 # 这里提前把子目录放进 sys.path，使 supervisor 进程也能 import，而无需在启动时
@@ -83,6 +87,9 @@ DEFAULTS = {
     "UPDATER_INSTANCE_ID": "default",
     "UPDATER_POLL_SECONDS": "10",
     "UPDATER_GIT_PULL": "1",
+    # 私有库数据 / 配置拉取总开关：0=本地模式（信号源不 fetch、私有配置不热更、不写 error）；
+    # 与 UPDATER_GIT_PULL（公共库代码）对称，填回 1 即恢复。默认 1 保持既有行为。
+    "UPDATER_PRIVATE_PULL": "1",
     # 本地领先码云时自动上推（双向同步的「推」那一侧）；分叉 / 工作区脏时不推
     "UPDATER_CODE_PUSH": "1",
     "UPDATER_CONFIG_MERGE": "structure",
@@ -109,6 +116,28 @@ SELF_FILES = (HERE / "run.py", HERE / "updater.py", HERE / "services.json")
 
 def _off(value):
     return str(value or "").strip().lower() in ("0", "false", "no", "off")
+
+
+def code_pull_enabled(cfg):
+    """公共库代码拉取是否启用（UPDATER_GIT_PULL）。
+
+    参数：cfg —— load_cfg 读出的配置字典。
+    返回：False 表示本地模式，git_pull / 启动同步 / code_signals 探头全部跳过；
+    True 表示仍按远程代码同步运行。私有库数据 / 配置同步与此无关，恒照常。
+    副作用：无（纯读配置）。
+    """
+    return not _off(cfg.get("UPDATER_GIT_PULL", "1"))
+
+
+def private_pull_enabled(cfg):
+    """私有库数据 / 配置拉取是否启用（UPDATER_PRIVATE_PULL）。
+
+    参数：cfg —— load_cfg 读出的配置字典。
+    返回：False 表示本地模式，私有库信号源不 fetch、私有配置不热更、不写 error；
+    True 表示仍按远程私有库同步运行。与公共库代码拉取开关相互独立。
+    副作用：无（纯读配置）。
+    """
+    return not _off(cfg.get("UPDATER_PRIVATE_PULL", "1"))
 
 
 def load_cfg(path=None):
@@ -261,6 +290,58 @@ def release_lock():
             updater.elog("释放实例锁失败", str(e))
 
 
+def kill_stale_service_processes(services):
+    """拉服务前清掉上次遗留的同名服务进程，保证每个服务只有一个实例在收发。
+
+    run.py 被强杀时 atexit 不执行、BotProcess.stop() 也没走，它 Popen 出来的
+    qq_bot.py 会变成 PPID=1 的孤儿继续跑；单实例锁只锁 run.py 自己，锁不住子进程。
+    于是每重启一次就多一个 qq_bot.py，同一个 @ 被多个实例各回一条 → 群里重复刷屏。
+    这里在拿到实例锁之后、本次 start() 之前，按 entry 脚本名匹配并 SIGTERM 掉
+    上次遗留的同名进程；本次子进程还没 Popen，不会被误杀。
+
+    参数：services —— 本次要拉起的服务列表（只取 s.entry 的脚本名做匹配）。
+    返回：无。副作用：向匹配到的残留进程发 SIGTERM、写流程日志；匹配/信号失败只记日志，
+          不阻断本次启动。
+    """
+    scripts = {os.path.basename(s.entry) for s in services if getattr(s, "entry", "")}
+    if not scripts:
+        return
+    my_pid = os.getpid()
+    parent = os.getppid()
+    try:
+        out = subprocess.check_output(
+            ["ps", "-eo", "pid,ppid,args"], stderr=subprocess.STDOUT,
+            text=True, timeout=10)
+    except Exception as e:
+        updater.elog("清理残留服务进程失败：无法列出进程，跳过", str(e))
+        return
+    killed = 0
+    for line in out.splitlines()[1:]:
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3 or not parts[0].isdigit():
+            continue
+        pid, ppid, args = int(parts[0]), int(parts[1]), parts[2]
+        if pid in (my_pid, parent):
+            continue
+        # 只匹配「python ... <脚本名>」的服务进程，别误杀 grep / 本 supervisor。
+        if not any(script in args for script in scripts):
+            continue
+        if "python" not in args.lower():
+            continue
+        try:
+            os.kill(pid, signal.SIGTERM)
+            killed += 1
+            updater.flog("清理残留服务进程 pid=%d ppid=%d args=%s"
+                         % (pid, ppid, args[:120]))
+        except ProcessLookupError:
+            pass                      # 进程刚自己退出，属正常竞态
+        except Exception as e:
+            updater.elog("清理残留服务进程失败", "pid=%d %s" % (pid, e))
+    if killed:
+        updater.flog("已清理 %d 个残留服务进程，等待退出" % killed)
+        time.sleep(1)                 # 给 SIGTERM 一点时间释放端口/WS 连接
+
+
 class BotProcess(object):
     """服务子进程：正常退出 / 崩溃由主循环接管，stdout+stderr 直接继承终端。"""
 
@@ -361,6 +442,7 @@ def preflight(cfg, store, services=None, service_stores=None,
     返回问题列表，便于离线测试断言。
     """
     problems = []
+    private_pull = private_pull_enabled(cfg)
     backend = (cfg.get("UPDATER_BACKEND") or "local").strip().lower()
     if backend == "github":
         repo = (cfg.get("UPDATER_GITHUB_REPO") or "").strip()
@@ -384,7 +466,7 @@ def preflight(cfg, store, services=None, service_stores=None,
                     problems.append("当前不是 git 仓库：启动时会用 UPDATER_CODE_REPO 自动自举")
                 else:
                     problems.append("当前不是 git 仓库且没配 UPDATER_CODE_REPO，自动同步不可用")
-    if not (cfg.get("UPDATER_DATA_REPO") or "").strip() \
+    if private_pull and not (cfg.get("UPDATER_DATA_REPO") or "").strip() \
             and not (cfg.get("UPDATER_DATA_REPO_BACKUP") or "").strip():
         problems.append("GIT 双源同步没配 UPDATER_DATA_REPO / BACKUP，无法拷贝私有库")
     try:
@@ -420,12 +502,13 @@ def preflight(cfg, store, services=None, service_stores=None,
                 sig_store.signal()
             except Exception as e:
                 problems.append("[%s] GIT 双源同步自检失败：%s" % (s.name, e))
-            try:
-                for name in (updater.CONFIG_NAME,):
-                    if st.read(name) is None:
-                        problems.append("[%s] 私有目录缺少 %s" % (s.name, name))
-            except Exception as e:
-                problems.append("[%s] 私有目录读取失败：%s" % (s.name, e))
+            if private_pull:
+                try:
+                    for name in (updater.CONFIG_NAME,):
+                        if st.read(name) is None:
+                            problems.append("[%s] 私有目录缺少 %s" % (s.name, name))
+                except Exception as e:
+                    problems.append("[%s] 私有目录读取失败：%s" % (s.name, e))
     for p in problems:
         _console("[warn] " + p)
     if not problems:
@@ -454,6 +537,89 @@ def self_syntax_ok():
             updater.elog("更新器自身代码校验失败，保持旧进程运行", "%s %s" % (p.name, e))
             return False
     return True
+
+
+def service_code_fingerprint(service):
+    """服务代码指纹：entry 所在目录顶层 .py 的 mtime_ns+size 拼接，scp 覆盖即变。
+
+    参数：service —— services.json 的一项，用它的 entry 定位代码目录。
+    返回：按文件名排序拼成的指纹串；目录 / 文件读不到时记 missing，不抛异常。
+    只取顶层 .py，不碰 data/ 下的运行时数据（那些由 updater 单独迁移）。
+    副作用：只读 stat，不改文件、不重启任何进程。
+    """
+    code_dir = (HERE / service.entry).parent
+    try:
+        names = sorted(p.name for p in code_dir.glob("*.py"))
+    except OSError:
+        return "dir:missing"
+    parts = []
+    for name in names:
+        try:
+            st = (code_dir / name).stat()
+            parts.append("%s:%s:%s" % (name, st.st_mtime_ns, st.st_size))
+        except OSError:
+            parts.append(name + ":missing")
+    return "|".join(parts)
+
+
+def service_code_syntax_ok(service):
+    """服务代码语法自检：重启前编译代码目录所有顶层 .py，有语法错就不换进程。
+
+    参数：service —— services.json 的一项，用它的 entry 定位代码目录。
+    返回：全部可编译 True；任一读不到 / SyntaxError False（并写异常日志）。
+    副作用：只读 + compile，不改文件；失败时调用 updater.elog 写异常日志。
+    """
+    code_dir = (HERE / service.entry).parent
+    try:
+        names = sorted(p.name for p in code_dir.glob("*.py"))
+    except OSError:
+        updater.elog("服务代码校验失败，保持旧进程运行", "代码目录读不到: %s" % service.entry)
+        return False
+    for name in names:
+        path = code_dir / name
+        try:
+            compile(path.read_text(encoding="utf-8"), name, "exec")
+        except (OSError, SyntaxError) as e:
+            updater.elog("服务代码校验失败，保持旧进程运行", "%s %s" % (name, e))
+            return False
+    return True
+
+
+def restart_services_on_code_change(services, bots, fingerprints, skip_names=()):
+    """组合：服务代码变化就自动重启对应进程，让 scp 直写的新代码生效。
+
+    调度：逐服务比对当前指纹与基线 → 无变化 / 首次观测跳过 → 本轮已被更新流程
+    重启的只刷新基线 → 语法自检不过保持旧进程且保留基线（下轮代码稳定再试）
+    → 其余 stop + start 并刷新基线。返回被重启的服务名列表交给调用方记日志。
+
+    参数：
+      services —— 本轮启用的服务清单；
+      bots —— {服务名: BotProcess}，用来 stop / start 目标进程；
+      fingerprints —— {服务名: 上轮指纹}，函数内就地刷新为当前值；
+      skip_names —— 本轮已被 do_update 处理过的服务名集合，只刷新不重启。
+    返回：本轮因代码变化被重启的服务名列表。
+    副作用：重启时短暂断服；就地改 fingerprints；写流程日志 / 异常日志。
+    """
+    restarted = []
+    for service in services:
+        current = service_code_fingerprint(service)
+        baseline = fingerprints.get(service.name)
+        if baseline is None:
+            fingerprints[service.name] = current      # 首次观测只记基线
+            continue
+        if current == baseline:
+            continue
+        if service.name in skip_names:
+            fingerprints[service.name] = current      # 更新流程已重启过
+            continue
+        if not service_code_syntax_ok(service):
+            continue                                  # 保留基线，下轮代码稳定再试
+        fingerprints[service.name] = current
+        updater.flog("[%s] 服务代码已更新，自动重启服务使新代码生效" % service.name)
+        bots[service.name].stop()
+        bots[service.name].start()
+        restarted.append(service.name)
+    return restarted
 
 
 def _as_list(bots):
@@ -1013,6 +1179,46 @@ def sync_config(cfg, store, svc, bot):
     return True
 
 
+def clean_logs_daily():
+    """动作：跨天后清一次日志根（归档昨天的固定日志、删除超期归档）。
+
+    参数：无；保留天数由 log_cleaner 自己读 WM_FLOW_LOG_DAYS（缺省 3 天，0=不清理）。
+    返回：True 表示本次真的执行了清理；False 表示今天已清过、模块缺失或执行失败。
+    副作用：延迟 import 上级目录 common/log_cleaner.py 调 clean_logs_root（会移动、删除日志文件）；
+            把当天日期写进 LOG_CLEAN_DAY_FILE；异常只记 Error 日志，绝不抛出影响主循环。
+    前置条件：HERE 的上一级存在 common/log_cleaner.py；手机副本没同步该模块时静默跳过，
+              与 autostart 的降级行为一致（宁可不清，也不能因为缺模块把 run.py 弄挂）。
+    """
+    day = time.strftime("%Y-%m-%d")
+    try:
+        if LOG_CLEAN_DAY_FILE.read_text(encoding="utf-8").strip() == day:
+            return False
+    except OSError:
+        pass                                  # 首跑没有状态文件，继续往下清
+    common_dir = HERE.parent / "common"
+    if not (common_dir / "log_cleaner.py").is_file():
+        return False
+    try:
+        if str(common_dir) not in sys.path:
+            sys.path.insert(0, str(common_dir))
+        from log_cleaner import clean_logs_root
+        result = clean_logs_root(str(HERE.parent / "logs"))
+    except Exception as e:
+        updater.elog("日志清理失败，本轮跳过", str(e))
+        return False
+    try:
+        LOG_CLEAN_DAY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        LOG_CLEAN_DAY_FILE.write_text(day, encoding="utf-8")
+    except OSError as e:
+        # 记不下日期只影响「今天会不会重复清」，清理本身已成功，降级为 Error 不中断
+        updater.elog("日志清理日期写盘失败", str(e))
+    archived = sum(len(v.get("archived", [])) for v in result.values())
+    removed = sum(len(v.get("removed", [])) for v in result.values())
+    updater.flog("日志清理完成 目录=%d 归档=%d 删除=%d"
+                 % (len(result), archived, removed))
+    return True
+
+
 def main():
     """统一 RUN：装配 → 自检 → 启动先同步 → 拉起所有服务 → 每 10 秒查信号。"""
     cfg = load_cfg()
@@ -1023,16 +1229,24 @@ def main():
         return 1
     try:
         services = enabled_services(load_services(), cfg)
+        private_pull = private_pull_enabled(cfg)
         root_store = updater.make_store_chain(cfg)
         service_stores = {s.name: updater.make_store_chain(cfg, s.remote_path)
                           for s in services}
         # 信号读公共仓库本体，数据读私有后端：10 秒轮询只在真有更新时才打私有库。
-        root_signals = updater.make_signal_store(cfg, chain=root_store)
+        # 私有库拉取关闭时用本地信号源（不 fetch、不写 error），与公共库本地模式对称。
+        root_signals = updater.make_signal_store(
+            cfg, chain=root_store, offline=not private_pull)
         signal_stores = {s.name: updater.make_signal_store(
-            cfg, s.remote_path, chain=service_stores[s.name])
+            cfg, s.remote_path, chain=service_stores[s.name],
+            offline=not private_pull)
             for s in services}
-        # 代码版本必须独立盯：只 push 公共库、私有库没动，也要能自动更新
-        code_signals = updater.make_code_signal_store(cfg)
+        # 代码版本必须独立盯：只 push 公共库、私有库没动，也要能自动更新。
+        # UPDATER_GIT_PULL=0（本地模式）时不装这个探头：否则每轮仍 git fetch 公共库、
+        # 命中还会触发一次「假更新」重启，与「远程代码拉取已关闭」矛盾。
+        # 私有库数据 / 配置同步走 root_signals / signal_stores，不受此开关影响。
+        code_signals = (updater.make_code_signal_store(cfg)
+                        if code_pull_enabled(cfg) else None)
     except Exception as e:
         _console("[fatal] 启动装配失败：%s" % e)
         updater.elog("启动装配失败", str(e))
@@ -1059,8 +1273,13 @@ def main():
     if self_fingerprint() != before_fp and restart_self([]):
         return 0
     bots = {s.name: BotProcess(s) for s in services}
+    # 清掉上次遗留的同名服务进程（强杀 run.py 会留下 PPID=1 的 qq_bot.py 孤儿），
+    # 否则每次重启多一个实例、同一个 @ 被多个 bot 各回一条 → 群里刷屏。
+    kill_stale_service_processes(services)
     for b in bots.values():
         b.start()
+    # 先记一份服务代码指纹基线：启动本身不触发重启，只有之后 scp 直写 .py 才触发。
+    service_code_fp = {s.name: service_code_fingerprint(s) for s in services}
     self_fp = self_fingerprint()
     crashes = {s.name: 0 for s in services}
     crash_since = {s.name: time.time() for s in services}
@@ -1073,6 +1292,8 @@ def main():
             time.sleep(poll)
             tick += 1
             now = time.time()
+            if tick == 1 or tick % LOG_CLEAN_CHECK_EVERY == 0:
+                clean_logs_daily()
             for name, b in bots.items():
                 if b.alive():
                     crashes[name] = 0
@@ -1186,9 +1407,15 @@ def main():
             for s, store, bot, sig, pull, new_code, data_sha in plan:
                 do_update(cfg, store, bot, sig, svc=s, pull=pull,
                           code_updated=new_code, data_sha=data_sha)
+            # scp 直写服务代码（.py）不走 git、git 信号检测不到 → 靠指纹变化补一道自动重启。
+            # 排除本轮已被 do_update 处理过的服务（plan 是最终全集），避免同一轮重启两次。
+            updated_names = {s.name for s, _, _, _, _, _, _ in plan}
+            restart_services_on_code_change(services, bots, service_code_fp,
+                                            skip_names=updated_names)
             # 私有库配置热更新（账号本人在网站 / git 改了 config）：只处理本轮没被
             # 代码更新碰过的服务，避免重复重启；检测哈希变化即按模板迁移 + 热重载。
-            if not _off(cfg.get("UPDATER_SYNC_PRIVATE_CONFIG", "1")):
+            # 私有库拉取关闭时跳过：st_store.read 会经 GitRepoStore.refresh 联网。
+            if private_pull and not _off(cfg.get("UPDATER_SYNC_PRIVATE_CONFIG", "1")):
                 for s in services:
                     if s.name in planned:
                         continue
