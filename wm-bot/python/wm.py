@@ -313,17 +313,8 @@ def mock_fetch(type_, name):
         row.update(_status_info(
             st, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - days * 86400))))
         orders.append(row)
-    orders, stats, samples, basis = _finish_rows(orders)
-    prices = [o["price"] for o in samples]
-    return {
-        "price": prices[0],
-        "median": int(statistics.median(prices)),
-        "unit": "铂金",
-        "count": len(orders),
-        "orders": orders,
-        "stats": stats,
-        "priceBasis": basis,
-    }
+    orders, _, _, _ = _finish_rows(orders)
+    return summarize_selected(select_reachable_extremes(orders), orders)
 
 
 # --------------------- 中英文翻译（wiki 来源，本地缓存） ---------------------
@@ -1096,6 +1087,59 @@ def _finish_rows(rows):
     return rows, stats, (reachable or rows), ("reachable" if reachable else "all")
 
 
+def select_reachable_extremes(rows):
+    """价格查询展示收窄：只留游戏中/在线，每组各取最低价与最高价两条。
+
+    参数：rows = 已排序的挂单列表（每项含 status/rank/price/bidOnly/stale）。
+    返回：收窄后的挂单列表（游戏中最低/最高 + 在线最低/最高，最多 4 条）；
+          同组仅一条时只留一条，最低与最高是同一条时也只留一条；组内无可用单则不产出。
+          离线与太久没登录的卖家一律忽略（价格再低也多半买不到）。
+    副作用：无（纯筛选，不改动入参 rows）。
+    """
+    reachable = [r for r in rows
+                 if r.get("rank", RANK_UNKNOWN) <= 1 and not r.get("stale")]
+    picked = []
+    for status in ("ingame", "online"):
+        group = [r for r in reachable if (r.get("status") or "") == status]
+        if not group:
+            continue
+        by_price = sorted(group, key=lambda r: r.get("price") or 0)
+        low, high = by_price[0], by_price[-1]
+        picked.append(low)
+        if high is not low:
+            picked.append(high)
+    return picked
+
+
+def summarize_selected(selected, full_rows):
+    """把收窄后的 4 条组装成统一的 result 数据段（供物品/紫卡查询共用）。
+
+    参数：selected = select_reachable_extremes 的结果（游戏中/在线各最低最高）；
+          full_rows = 收窄前的完整挂单列表（stats 统计仍按它算，概览不受影响）。
+    返回：{"price", "median", "unit", "count", "orders", "stats", "priceBasis",
+          "totalCount"} 的数据段字典；selected 为空时 price/median 为 None。
+    副作用：无（纯组装）。
+    """
+    stats = {"ingame": 0, "online": 0, "offline": 0, "unknown": 0, "stale": 0}
+    for r in full_rows:
+        st = r.get("status") or "unknown"
+        stats[st] = stats.get(st, 0) + 1
+        if r.get("stale"):
+            stats["stale"] += 1
+    buyable = [r["price"] for r in selected if not r.get("bidOnly")]
+    prices = buyable or [r["price"] for r in selected]
+    return {
+        "price": prices[0] if prices else None,
+        "median": int(statistics.median(prices)) if prices else None,
+        "unit": "铂金",
+        "count": len(selected),
+        "orders": list(selected),
+        "stats": stats,
+        "priceBasis": "reachable" if selected else "all",
+        "totalCount": len(full_rows),
+    }
+
+
 # ----------------------------- 取数 -----------------------------
 def fetch_item(name):
     if SOURCE == "mock":
@@ -1142,19 +1186,11 @@ def fetch_item(name):
             rows.append(row)
         if not rows:
             raise RuntimeError(f"「{name}」(slug={slug}) 订单无有效价格")
-        rows, stats, samples, basis = _finish_rows(rows)
-        prices = [r["price"] for r in samples]
+        rows, _, _, _ = _finish_rows(rows)
+        data = summarize_selected(select_reachable_extremes(rows), rows)
         _log(f"slug 命中 {slug}，已记入局部缓存（下次只发 1 个请求）")
-        return {
-            "price": prices[0],
-            "median": int(statistics.median(prices)),
-            "unit": "铂金",
-            "count": len(rows),
-            "orders": rows,
-            "stats": stats,
-            "priceBasis": basis,
-            "url": f"https://warframe.market/items/{slug}",   # WM 网页（具体物品页）
-        }
+        data["url"] = f"https://warframe.market/items/{slug}"   # WM 网页（具体物品页）
+        return data
     raise ItemNotFound(
         f"「{name}」在 WM 找不到对应可交易物品（已试：{', '.join(tried)}）。"
         "请用 WM 上的完整物品名，例如 Boltor Prime Set / Boltor Prime Blueprint / Saryn Prime Systems")
@@ -1230,18 +1266,9 @@ def fetch_riven(name, stat_groups=None, stat_label=""):
             }
     if not rows:
         raise RuntimeError(f"「{name}」拍卖无有效价格")
-    rows, stats, samples, basis = _finish_rows(rows)
-    prices = [r["price"] for r in samples]
-    result = {
-        "price": prices[0],
-        "median": int(statistics.median(prices)),
-        "unit": "铂金",
-        "count": len(rows),
-        "orders": rows,
-        "stats": stats,
-        "priceBasis": basis,
-        "url": f"https://warframe.market/auctions/riven/{slug}",   # WM 网页（紫卡拍卖页）
-    }
+    rows, _, _, _ = _finish_rows(rows)
+    result = summarize_selected(select_reachable_extremes(rows), rows)
+    result["url"] = f"https://warframe.market/auctions/riven/{slug}"   # WM 网页（紫卡拍卖页）
     if filter_note:
         result["filterNote"] = filter_note
     return result
@@ -1644,38 +1671,24 @@ def _body_lines(result, entry):
         # 带词条筛选但无全命中：只回筛选摘要，不摆空列表、也不拿部分命中的低价冒充足价。
         lines.append("没有同时满足全部词条的挂单：少写一个词条再查，或用「紫卡分析」看粗略参考价")
         return lines
-    head = f"WM 在售（共 {d.get('count', len(orders))} 条"
+    total = d.get("totalCount", len(orders))
+    head = f"WM 在售（共 {total} 条，下面只列游戏中/在线各取最低价与最高价"
     bits = [f"{STATUS_MARK[k]}{STATUS_TEXT[k]} {st[k]}"
-            for k in ("ingame", "online", "offline") if st.get(k)]
+            for k in ("ingame", "online") if st.get(k)]
     if bits:
         head += "：" + " · ".join(bits)
-        if st.get("stale"):
-            head += f"，其中 {st['stale']} 个 {OFFLINE_STALE_DAYS} 天没登录"
     lines.append(head + "）")
-    if bits:
-        lines.append("排序：🟢游戏中 → 🔵在线 → ⚪离线（同组内价格从低到高；离线太久没登录的沉底）")
-        lines.append("昵称颜色：游戏中=红 · 在线=蓝 · 离线=灰｜行首 [游戏中]/[在线]/[离线] 是状态标签")
-    if d.get("priceBasis") == "all" and st and not (st.get("ingame") or st.get("online")):
-        lines.append("⚠️ 现在没有游戏中/在线的卖家，以下全是离线报价，多半联系不上，仅供参考。")
-    for i, o in enumerate(orders[:15], 1):
+    lines.append("只看游戏中/在线（离线一律忽略）：每组列最低价与最高价，同组内价低在前")
+    if not orders:
+        lines.append("⚠️ 现在没有游戏中/在线的卖家，暂不列出离线报价（多半联系不上）。")
+    for i, o in enumerate(orders[:8], 1):
         mark = STATUS_MARK.get(o.get("status") or "", "")
         pre = (mark + " ") if mark else ""
         extra = []
         if o.get("bidOnly"):
             extra.append("仅竞价")
-        if o.get("status") == "offline" and o.get("days") is not None:
-            extra.append("今天在线过" if o["days"] < 1 else f"{o['days']}天前在线")
         tail = (" · " + " · ".join(extra)) if extra else ""
         lines.append(f"{i}. {pre}{o['seller']} — {o['price']} 铂金 ×{o.get('quantity', 1)}{tail}")
-    if len(orders) > 15:
-        rest = orders[15:]
-        off = sum(1 for r in rest if r.get("status") == "offline")
-        # 「最低价」只算能直接买到的（有一口价的）；全是竞价时才退回起拍价
-        cand = [r["price"] for r in rest if not r.get("bidOnly")] or [r["price"] for r in rest]
-        line = f"（其余 {len(rest)} 条未列出，最低 {min(cand)} 铂金"
-        line += "，多为离线卖家，价格低但多半联系不上）" if off * 2 >= len(rest) \
-            else "，其中也有在线卖家）"
-        lines.append(line)
     ts = entry.get("ts", 0)
     mins = max(0, int((time.time() * 1000 - ts) / 60000)) if ts else 0
     hm = f"{mins // 60}小时{mins % 60}分" if mins >= 60 else f"{mins}分钟"
@@ -1737,7 +1750,7 @@ def seller_colors(result):
     """返回 {卖家昵称: RGB}，供白底卡片给昵称按在线状态上色。
 
     游戏中 → 红，在线 → 蓝，离线 → 灰。纯文字回复不受影响。
-    只覆盖实际列进回复的前 15 条，避免长列表里误伤同名文本。
+    只覆盖实际列进回复的报价（游戏中/在线各最低最高，最多 4 条），避免误伤同名文本。
     """
     entry = result.get("entry")
     if not entry or result.get("served") in ("translate", "help", "error"):
@@ -1779,6 +1792,7 @@ def format_reply(result):
             "                               元素：火/冰/电/毒/病毒/腐蚀/毒气/磁力/辐射/爆炸\n"
             "                               近战：切割/冲击/穿刺/处决/连击/重击；阵营：对G/对C/对I\n"
             "                             多个简写=全都要有；价格只按全命中统计\n"
+            "                             报价只看游戏中/在线各最低价与最高价（离线忽略）\n"
             "  @机器人 翻译 <名称>      中↔英名称翻译（如 翻译 螺钉步枪）\n"
             "  @机器人 翻译 同步        联网拉全量中英对照词库（一次即可，之后查询不再联网）\n"
             "  @机器人 报错 WM|ZK <名称>  数据有误，强制再查一次\n"

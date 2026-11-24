@@ -232,6 +232,33 @@ class TestFetchRivenFilter(unittest.TestCase):
         self.assertEqual(r["count"], 1)
         self.assertNotIn("filterNote", r)
 
+    def test_only_reachable_extremes(self):
+        # 展示收窄：离线全丢；游戏中、在线各只留最低价与最高价两条
+        self._patch([
+            _auction(100, [], status="ingame"),
+            _auction(200, [], status="ingame"),
+            _auction(300, [], status="ingame"),
+            _auction(50, [], status="online"),
+            _auction(90, [], status="online"),
+            _auction(1, [], status="offline"),        # 离线最低价，必须被忽略
+        ])
+        r = wm.fetch_riven("braton")
+        self.assertEqual(r["count"], 4)
+        self.assertEqual([o["price"] for o in r["orders"]], [100, 300, 50, 90])
+        self.assertEqual([o["status"] for o in r["orders"]],
+                         ["ingame", "ingame", "online", "online"])
+        self.assertEqual(r["price"], 100)             # 最低可买价来自游戏中最低
+        self.assertEqual(r["stats"]["offline"], 1)    # 概览仍统计离线总数，只是不列出
+
+    def test_single_reachable_per_group(self):
+        # 每组只有一条时只留一条；最低=最高同一条也只留一条
+        picked = wm.select_reachable_extremes([
+            {"price": 40, "status": "ingame", "rank": 0, "bidOnly": False},
+            {"price": 70, "status": "online", "rank": 1, "bidOnly": False},
+            {"price": 10, "status": "offline", "rank": 2, "bidOnly": False},
+        ])
+        self.assertEqual([o["price"] for o in picked], [40, 70])
+
     def test_auction_request_uses_price_sort(self):
         # 拍卖搜索必须带 sort_by=price_asc：WM 默认批次只回 100 条且排序不定，
         # 不加会把正常价位挂单挤出，导致最低价被天价单顶到 10000（见装机现场 DXX01 65p 缺失）。
