@@ -232,6 +232,20 @@ class TestFetchRivenFilter(unittest.TestCase):
         self.assertEqual(r["count"], 1)
         self.assertNotIn("filterNote", r)
 
+    def test_auction_request_uses_price_sort(self):
+        # 拍卖搜索必须带 sort_by=price_asc：WM 默认批次只回 100 条且排序不定，
+        # 不加会把正常价位挂单挤出，导致最低价被天价单顶到 10000（见装机现场 DXX01 65p 缺失）。
+        seen = {}
+        def fake_get(path, params=None):
+            seen["path"] = path
+            seen["params"] = params
+            return {"payload": {"auctions": [_auction(65, ["heat_damage"])]}}
+        wm.http_get = fake_get
+        wm.fetch_riven("strun")
+        self.assertEqual(seen["path"], "/v1/auctions/search")
+        self.assertEqual(seen["params"]["sort_by"], "price_asc")
+        self.assertEqual(seen["params"]["weapon_url_name"], "strun")
+
 
 class TestReplyText(unittest.TestCase):
     def test_no_full_match_hint(self):

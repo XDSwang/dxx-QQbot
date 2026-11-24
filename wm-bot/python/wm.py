@@ -64,6 +64,9 @@ HEADERS = {
     "Language": "zh-hans",
     "User-Agent": UA,
 }
+# 拍卖搜索默认批次只回 100 条且排序不定，正常价位挂单（如 65p）常被挤出；
+# 固定按价格升序，保证低价在售单稳定进入这 100 条（实测 price_asc 有效，page 参数被 WM 忽略）。
+RIVEN_AUCTION_SORT = "price_asc"
 
 SOURCE = os.environ.get("WM_SOURCE", "warframe")   # warframe（真实访问） | mock（离线假数据）
 
@@ -1173,7 +1176,8 @@ def fetch_riven(name, stat_groups=None, stat_label=""):
     slug = riven_slug(name)
     if not slug:
         raise RuntimeError(f"「{name}」不是有效英文武器名，请用 WM 英文武器名（如 Tigris）")
-    j = http_get("/v1/auctions/search", {"type": "riven", "weapon_url_name": slug})
+    j = http_get("/v1/auctions/search", {"type": "riven", "weapon_url_name": slug,
+                                          "sort_by": RIVEN_AUCTION_SORT})
     auctions = j.get("payload", {}).get("auctions") or []
     if not auctions:
         raise RuntimeError(f"「{name}」当前无紫卡拍卖")
