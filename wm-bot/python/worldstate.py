@@ -1342,6 +1342,25 @@ def ensure_fresh():
 _COMPACT = False
 
 
+# 查询时的缓存陈旧判定阈值（秒）：超过就先同步补一次全量再渲染。
+# 180s ≈ 主任务正常按条目到期刷新的间隔远小于它，只有「循环没起来 / 进程被冻过」
+# 才会触发；可用 WS_QUERY_STALE_SECONDS 环境变量覆盖。
+WS_QUERY_STALE_SECONDS = float(os.environ.get("WS_QUERY_STALE_SECONDS") or 180)
+
+
+def _query_cache_stale():
+    """缓存是否陈旧到需要在查询时同步补刷：没数据，或 fetched_at 距今超阈值。
+
+    参数：无。返回：True=需要补刷。
+    副作用：无（纯读缓存）。
+    """
+    c = get_cache()
+    if not c.get("data"):
+        return True
+    fetched = _cache_gen()
+    return fetched <= 0 or (time.time() - fetched) > WS_QUERY_STALE_SECONDS
+
+
 def _cap(full, brief):
     return brief if _COMPACT else full
 
@@ -1649,15 +1668,23 @@ def _fmt_alerts(s):
 # 九重天（Railjack / Empyrean）在 wf.wiki 里写成「XX比邻星域」，
 # 和常规星球混在一起显示很乱，所以单独成组放在下面，组内自己排。
 TIER_ORDER = ("古纪", "前纪", "中纪", "后纪", "安魂", "全能")
+# 【档位映射】2026-11-22 官方核查（api.warframe.com worldState.php）：始源裂缝的
+# ActiveMissionTier 枚举已出现 VoidT5/VoidT6 新值（各 3 条、各带 1 条钢铁），
+# 只是尚未分给九重天（VoidStorms 仍 VoidT1~T4）。把官方码全部收进映射表，
+# DE 开放九重天 T5/T6 或换官方源直连当天就能直接出结果，不用再改这层。
+# 对照：VoidT1=古纪(Lith) T2=前纪(Meso) T3=中纪(Neo) T4=后纪(Axi) T5=安魂(Requiem) T6=全能(Omnia)。
 TIER_ALIAS = {
-    "lith": "古纪", "古": "古纪", "古纪": "古纪",
-    "meso": "前纪", "前": "前纪", "前纪": "前纪",
-    "neo": "中纪", "中": "中纪", "中纪": "中纪",
-    "axi": "后纪", "后": "后纪", "后纪": "后纪",
-    "requiem": "安魂", "安魂": "安魂",
-    "omnia": "全能", "全能": "全能",
+    "lith": "古纪", "古": "古纪", "古纪": "古纪", "voidt1": "古纪",
+    "meso": "前纪", "前": "前纪", "前纪": "前纪", "voidt2": "前纪",
+    "neo": "中纪", "中": "中纪", "中纪": "中纪", "voidt3": "中纪",
+    "axi": "后纪", "后": "后纪", "后纪": "后纪", "voidt4": "后纪",
+    "requiem": "安魂", "安魂": "安魂", "voidt5": "安魂",
+    "omnia": "全能", "全能": "全能", "voidt6": "全能",
 }
 RAILJACK_MARKERS = ("比邻星域", "proxima", "empyrean", "railjack", "九重天")
+# 九重天独立指令的触发词（「九重天裂缝」必须排在「九重天」前面，先替换长词）。
+# 不收「虚空风暴」：它在下面 FISSURE_MISSION_TOKENS 里是任务类型名，会与裂缝过滤冲突。
+RAILJACK_CMD_WORDS = ("九重天裂缝", "九重天", "railjack", "empyrean", "voidstorm")
 
 # 裂缝过滤用的「任务类型」词表（中文优先，附带英文；长词在前，避免「移动防御」
 # 被「防御」抢先截断）。用来把「火星中断」「后纪中断」这类连写过滤词切成独立条件。
@@ -1800,9 +1827,10 @@ def is_railjack(f):
 
 
 def _fmt_fissure_list(items, title, tokens=None):
-    """常规星球在上、九重天在下；各组内按遗物等级再按剩余时间升序。
+    """按遗物等级（古→前→中→后→安魂→全能）分组，组内按剩余时间升序。
 
-    tokens：裂缝过滤条件（AND，每条都是条目字段的子串）；为空不过滤。
+    tokens：过滤条件（AND，每条都是条目字段的子串）；为空不过滤。
+    分栏（普通 / 钢铁 / 九重天）由调用方先切好，这里只管过滤、排序与排版。
     """
     if tokens:
         items = [f for f in items if _fissure_matches(f, tokens)]
@@ -1810,61 +1838,78 @@ def _fmt_fissure_list(items, title, tokens=None):
         if tokens:
             return f"{title}：（按「{' '.join(tokens)}」过滤后当前无匹配）"
         return f"{title}：（当前无）"
-    # 已过期的条目不再列出（缓存没赶上刷新时会堆一批「剩余：已结束」，看着像还有）
+    # 过期条目不再悄悄隐藏（2026-11-22 用户拍板）：列在活条目后面，单独一栏
+    # 标「已过期 + 过了多久」。缓存是全量快照，新一批刷新进来自然替换旧的，
+    # 所以过期栏只是让「为什么变少了」看得见，不需要额外清理动作。
     now = time.time()
-    live = [f for f in items
-            if _to_epoch(f.get("expiry")) is None or _to_epoch(f.get("expiry")) > now]
-    expired = len(items) - len(live)
+    live, dead = [], []
+    for f in items:
+        e = _to_epoch(f.get("expiry"))
+        (dead if (e is not None and e <= now) else live).append(f)
     if not live:
         return f"{title}：（缓存里的 {len(items)} 条都已结束，等下一次刷新）"
-
-    normal = [f for f in live if not is_railjack(f)]
-    rj = [f for f in live if is_railjack(f)]
 
     def sort_key(f):
         e = _to_epoch(f.get("expiry"))
         return (tier_rank(f.get("tier")), e if e is not None else float("inf"))
 
-    normal.sort(key=sort_key)
-    rj.sort(key=sort_key)
-
-    groups = [(n, g) for n, g in (("常规星球", normal), ("九重天", rj)) if g]
-    # 单栏给全（每组最多 30 条）；一次问多个栏目走精简，两组各露面 2 条，
-    # 免得九重天全被排在前面的常规星球挤掉。
-    per = _cap(30, 2 if len(groups) > 1 else 4)
-    out = []
-    for gi, (gname, group) in enumerate(groups):
-        if gi:
-            out.append("")            # 空行 = 卡片里另起一个分区，视觉上上下两块
-        head = (f"{title} · {gname}（共 {len(group)}）" if len(groups) > 1
-                else f"{title}（共 {len(group)}）")
-        out.append(head)
-        pick = group[:per]
-        last_tier = None
-        for num, f in enumerate(pick, 1):
+    live.sort(key=sort_key)
+    # 单栏给全（最多 30 条）；一次问多个栏目走精简，露 4 条防卡片过长。
+    pick = live[:_cap(30, 4)]
+    total = len(live) + len(dead)
+    head = f"{title}（共 {total}，其中 {len(dead)} 条已过期）" if dead else f"{title}（共 {total}）"
+    out = [head]
+    last_tier = None
+    for num, f in enumerate(pick, 1):
+        tn = tier_name(f.get("tier"))
+        # 未知档位兜底（2026-11-22 设计）：认不出就按原始名各自成组、排在已知组后面，
+        # 条目一条不丢、组名还能看出是哪个新档位（如 DE 新开 VoidT7 直接显示原始码）。
+        band = tn if tn in TIER_ORDER else (f"其它（{tn}）" if tn else "其它")
+        if band != last_tier:
+            out.append(f"— {band} —")
+            last_tier = band
+        out.append(f"{num}. {f.get('node', '?')} · {f.get('missionType', '?')} · "
+                   f"{f.get('enemy', '?')} · {tn or '?'}")
+        out.append(f"   剩余：{_fmt_left(f.get('expiry'))}")
+    rest = len(live) - len(pick)
+    if rest > 0:
+        out.append(f"   …… 还有 {rest} 条（单独发「{title.split()[-1]}」看全部）")
+    if dead:
+        # 过期最久的排最后（跟活条目「先到期先走」方向一致）；时间=超过结束多久。
+        dead.sort(key=lambda f: _to_epoch(f.get("expiry")) or 0.0, reverse=True)
+        out.append("— 已过期 —")
+        for num, f in enumerate(dead, len(pick) + 1):
+            e = _to_epoch(f.get("expiry")) or now
             tn = tier_name(f.get("tier"))
-            band = tn if tn in TIER_ORDER else "其它"
-            if band != last_tier:
-                out.append(f"— {band} —")
-                last_tier = band
             out.append(f"{num}. {f.get('node', '?')} · {f.get('missionType', '?')} · "
                        f"{f.get('enemy', '?')} · {tn or '?'}")
-            out.append(f"   剩余：{_fmt_left(f.get('expiry'))}")
-        rest = len(group) - len(pick)
-        if rest > 0:
-            out.append(f"   …… 还有 {rest} 条（单独发「{title.split()[-1]}」看全部）")
-    if expired:
-        out.append(f"   （另有 {expired} 条已结束，未列出）")
+            out.append(f"   已过期 {_human(now - e)}")
     return "\n".join(out)
 
 
 def _fmt_fissures(s, tokens=None):
-    return _fmt_fissure_list(s.get("fissures") or [], "🔥 裂缝", tokens)
+    """普通裂缝：只列常规星球；九重天是独立一栏（_fmt_railjack），不混进来。"""
+    items = [f for f in (s.get("fissures") or []) if not is_railjack(f)]
+    return _fmt_fissure_list(items, "🔥 裂缝", tokens)
 
 
 def _fmt_steel(s, tokens=None):
+    """钢铁裂缝：钢铁之路只在常规星球轮换；九重天没有单独的钢铁条目（见 _fmt_railjack）。"""
     sp = s.get("steelPath") or {}
     return _fmt_fissure_list(sp.get("current") or [], "⚙️ 钢铁裂缝", tokens)
+
+
+def _fmt_railjack(s, tokens=None):
+    """九重天裂缝（Empyrean 虚空风暴）：独立一栏，按遗物等级（古/前/中/后）分组。
+
+    数据源里九重天只有一份、不分普通/钢铁（同一批在钢铁难度下也能打），
+    所以不和「裂缝 / 钢铁裂缝」混排，单独成栏避免看成普通的子分类。
+    将来适配（2026-11-22 官方核查结论）：官方 ActiveMissionTier 已出现 VoidT5/VoidT6，
+    尚未分给九重天；映射表已收全官方码（TIER_ALIAS），DE 开放当天免改直接出结果，
+    再有 VoidT7 之类新值也有未知档位兜底（各自成组、显示原始码、排最后）。
+    """
+    items = [f for f in (s.get("fissures") or []) if is_railjack(f)]
+    return _fmt_fissure_list(items, "🌌 九重天裂缝", tokens)
 
 
 def _fmt_sortie(s):
@@ -2321,6 +2366,7 @@ TYPES = {
     "arbitration":  ("仲裁", _fmt_arbitration),
     "fissures":     ("裂缝", _fmt_fissures),
     "steel":        ("钢铁裂缝", _fmt_steel),
+    "railjack":     ("九重天裂缝", _fmt_railjack),
     "bounty":       ("赏金", _fmt_bounty),
     "bountyrot":    ("赏金轮换", _fmt_bounty_rot),
     "tenet":        ("信条武器", _fmt_tenet),
@@ -2361,6 +2407,9 @@ KEYWORDS = {
     "仲裁": "arbitration", "arbitration": "arbitration", "arb": "arbitration",
     "裂缝": "fissures", "fissure": "fissures", "fissures": "fissures",
     "钢铁": "steel", "钢铁裂缝": "steel", "steel": "steel", "steelpath": "steel",
+    # 九重天裂缝是独立一栏（Empyrean 虚空风暴）：和普通/钢铁裂缝并列，不是子分类
+    "九重天": "railjack", "九重天裂缝": "railjack",
+    "railjack": "railjack", "empyrean": "railjack", "voidstorm": "railjack",
     "赏金": "bounty", "悬赏": "bounty", "bounty": "bounty",
     "赏金轮换": "bountyrot", "轮换": "bountyrot", "bountyrot": "bountyrot",
     "信条": "tenet", "tenet": "tenet", "信条武器": "tenet",
@@ -2518,6 +2567,11 @@ def parse_ws_command(text):
     if sw:
         return sw
     first = t.split()[0] if t.split() else t
+    # 口语「关闭监控 / 关掉监控 / 停掉监控」= 「停止监控」的另一种说法。
+    # 用户实际会这么发（原先落到不认识，只回用法提示，看着像没生效）。
+    for _w in ("关闭监控", "关掉监控", "停掉监控", "关闭订阅"):
+        if first.startswith(_w):
+            return _parse_stop("停止监控" + t[len(_w):])
     if first.startswith("监控"):
         return _parse_monitor(t[2:].strip())
     if first.startswith("monitor"):
@@ -2528,6 +2582,13 @@ def parse_ws_command(text):
         return {"action": "help"}
     if t in PLAN_WORDS:
         return {"action": "plan"}
+    # 九重天裂缝是独立一栏：必须先于裂缝判定，否则「九重天裂缝」里的「裂缝」二字
+    # 会被当成普通裂缝。余下的词按遗物等级（古/前/中/后）/任务类型/地点过滤。
+    rj_word = next((w for w in RAILJACK_CMD_WORDS if w in t), None)
+    if rj_word:
+        rest = re.sub(r"(裂缝|裂隙|fissure)", " ", t.replace(rj_word, " ")).strip()
+        return {"action": "query", "types": ["railjack"],
+                "filter": parse_fissure_tokens(rest) if rest else []}
     # 显式带「裂缝 / 钢铁裂缝」的查询也按维度过滤（监控与查询通用）。
     # 回廊词里的「钢铁」不是裂缝：先剔掉再判，否则「钢铁回廊」会被当钢铁裂缝。
     fis_t = t
@@ -2562,8 +2623,21 @@ def _parse_monitor(rest):
     if low == "":
         # 裸「监控」= 查看监控状态（群内不带 @ 看本群概览，@ 了机器人看@的人自己的）
         return {"action": "monitor_status"}
+    # 「监控关闭 / 监控关闭裂缝」= 停掉自己的监控（口语顺序，等价「停止监控」）。
+    # 用前缀判定而不是整句相等，这样带栏目也能正确落到某一栏上。
+    for _p in ("关闭", "关掉", "停止", "关"):
+        if low.startswith(_p):
+            return _parse_stop("停止监控" + low[len(_p):])
+    # 九重天裂缝是独立一栏：先把这组词摘出来（「九重天裂缝」里的「裂缝」也不能留给
+    # 裂缝解析，否则会既开 railjack 又开 fissures），剩下的词可用于等级/任务过滤。
+    rj_hit = False
+    for w in RAILJACK_CMD_WORDS:
+        if w in low:
+            low = low.replace(w, " ")
+            rj_hit = True
+    low = low.strip()
     # 其它（非裂缝）栏目关键词：与显式「裂缝」词可同时出现（如「监控 裂缝后纪 警报」）
-    other_cols = set()
+    other_cols = {"railjack"} if rj_hit else set()
     for kw, k in KEYWORDS.items():
         if k in ("fissures", "steel", "__all__"):
             continue
@@ -2579,6 +2653,18 @@ def _parse_monitor(rest):
             if kw in rest:
                 rest = rest.replace(kw, "")
         bounty_toks = parse_bounty_tokens(rest)
+    # 九重天可按遗物等级（古/前/中/后）/ 任务类型 / 地点缩小：并列栏目词先剔掉，
+    # 有无法识别的残留就不带过滤，避免开出一个永远推不出东西的监控。
+    rj_toks = []
+    if rj_hit:
+        rj_rest = low
+        for kw, k in KEYWORDS.items():
+            if k in ("fissures", "steel", "railjack", "__all__", "bounty", "bountyrot"):
+                continue
+            rj_rest = rj_rest.replace(kw, " ")
+        conds, leftover = _tokenize_fissure(rj_rest)
+        if conds and not leftover:
+            rj_toks = conds
     # 回廊（无尽回廊 / 钢铁回廊 / 灵化）不是裂缝：先剔掉这些词再判裂缝，
     # 否则「监控 钢铁回廊」里的「钢铁」会被当成钢铁裂缝，多开一个栏目。
     fis_low = low
@@ -2596,7 +2682,8 @@ def _parse_monitor(rest):
         if spec["tokens"]:
             out["fissure_filter"] = {spec["column"]: spec["tokens"]}
         return out
-    types = set()
+    # 九重天的词已从 low 里摘掉，这里先把它记进栏目集合，再照常扫其余关键词
+    types = {"railjack"} if rj_hit else set()
     used = []
     # 显式写了裂缝时，地名已被当成裂缝过滤条件，不再额外开对应栏目
     # （「监控 裂缝扎里曼中断」只要裂缝，不要外加扎里曼赏金）
@@ -2625,6 +2712,9 @@ def _parse_monitor(rest):
     out = {"action": "monitor", "types": sorted(types)}
     if spec is not None and spec["tokens"]:
         out["fissure_filter"] = {spec["column"]: spec["tokens"]}
+    if rj_toks:
+        # 九重天可按遗物等级 / 任务类型 / 地点缩小；与裂缝过滤互不干扰
+        out.setdefault("fissure_filter", {})["railjack"] = rj_toks
     if bounty_toks:
         out["bounty_filter"] = bounty_toks
     return out
@@ -2633,8 +2723,10 @@ def _parse_monitor(rest):
 HELP_TEXT = (
     "🌐 世界状态查询（星际战甲国际服，一次全量取回，按结束时间排序更新）：\n"
     "  平原：平原（五处时间一起给，各处附自己的赏金）/ 希图斯 / 奥布山谷 / 魔胎之境 / 双衍 / 扎里曼\n"
-    "  战斗：裂缝（常规星球在上、九重天在下，各按 古→前→中→后→安魂→全能 排序）\n"
-    "        钢铁裂缝 / 突击 / 仲裁 / 入侵 / 警报 / 活动\n"
+    "  战斗：裂缝（普通裂缝，只列常规星球，按 古→前→中→后→安魂→全能 排序）\n"
+    "        钢铁裂缝（钢铁之路，也只列常规星球）\n"
+    "        九重天（比邻星域虚空风暴，独立一栏，同样按遗物等级分组）\n"
+    "        突击 / 仲裁 / 入侵 / 警报 / 活动\n"
     "        回廊（本周普通回廊三选一战甲 + 钢铁回廊五把灵化武器，每周一 00:00 UTC 换；\n"
     "             它就在双衍王境里，查「双衍王境」也会一起给）\n"
     "  轮换：商人 / 瓦奇娅 / 特惠 / 电波 / 加成\n"
@@ -2654,34 +2746,40 @@ HELP_TEXT = (
     "  其它：新闻 / 全部\n"
     "  监控 <词>     在本会话开启推送（如 监控 警报 / 监控 裂缝 / 监控 平原）\n"
     "  监控（不带内容）= 查看监控状态：\n"
-    "                      · 群内直接发「dxx 监控」→ 看【本群】监控总览（哪些栏目在监控、\n"
-    "                        各栏目订阅人数、主推栏目、过滤条件）；\n"
-    "                      · @机器人 监控 → 看【你自己的】监控（你订阅了哪些栏目）。\n"
+    "                      · 群里 @机器人 发「监控」→ 看【你自己的】监控（你订阅了哪些栏目）；\n"
+    "                      · 私聊直接发「监控」→ 同样看你自己的监控。\n"
     "                      ⚠️ 裸「监控 不认识的词」不会全开，会提示你怎样用；\n"
     "                         要监控全部栏目，必须发完整的「监控全部」。\n"
     "  裂缝可按维度缩小：纪（古/前/中/后/安魂/全能）+ 星球（火星…）+ 任务类型（中断…）\n"
     "                     例：监控 裂缝 后纪   监控 裂缝 火星 中断   监控 钢铁裂缝 古纪\n"
+    "                         监控 九重天 后纪   监控 九重天 前纪\n"
     "                     多条件 AND；连写也行（后纪中断 = 后纪且中断）。\n"
-    "                     ⚠️ 裂缝=普通裂缝，钢铁裂缝=钢铁之路，两栏分开算：\n"
-    "                        「监控 裂缝 后纪」只看普通；「监控 钢铁裂缝 后纪」只看钢铁。\n"
+    "                     ⚠️ 三栏各自独立、互不包含：\n"
+    "                        裂缝 = 普通裂缝（常规星球）；钢铁裂缝 = 钢铁之路（常规星球）；\n"
+    "                        九重天 = 比邻星域虚空风暴，独立一栏，按遗物等级分组。\n"
+    "                        九重天数据源只有一份（不分普通/钢铁，同一批在钢铁难度下也能打），\n"
+    "                        所以不出现在前两栏里，要看得单独发「九重天」。\n"
     "  停止监控       只停你自己的推送（群里别人开的、别的群、私聊都不受影响）\n"
     "  停止监控 警报  只停你监控的某个栏目（可写多个：停止监控 警报 裂缝）\n"
     "  停止全部监控   停掉本群所有人的监控 + 清除本群的开关设置（只影响本群）\n"
     "  ★ 发消息直接开关主推，不用改配置、不用重启（设置会存盘，重启后自动恢复）：\n"
     "      活动=开启    警报=开启    活动=关闭    警报=关闭\n"
+    "      钢铁裂缝=开启  钢铁裂缝=关闭  九重天=开启  九重天=关闭（其它栏目同理，把栏目名换掉即可）\n"
     "      也支持 alerts=on / events=off / 活动 开启 / 关闭 警报 / 活动=开启，警报=开启\n"
     "      全部=开启（所有栏目）/ 主推=开启（警报+活动）/ 主推状态（看当前开关）\n"
+    "      ⚠️ 开关指令直接写「栏目=开启/关闭」，前面不要加「监控」二字；\n"
+    "         「监控钢铁裂缝=关闭」不识别，正确写法是「钢铁裂缝=关闭」。\n"
     "    开启 = 自动纳入本会话监控并设为主推；关闭 = 不主推，周期推送里也剔除。\n"
     "  ★ 警报 / 活动默认主推：出现新条目立即单独推一条（不等 5 分钟周期，60 秒防抖）；\n"
     "    刚开监控只记现状、不补发历史；其余栏目内容变了才推（倒计时不算变化）。\n"
     "  计划           查看按最快结束排好的队列与下次更新时间\n"
     "  回复形式：默认一律发白底卡片图；要复制文字就在指令前加「文字」两个字，\n"
-    "        例如「文字 dxx 裂缝」「文字 dxx WM Boltor Prime」。\n"
-    "  ⚠️ 所有交互指令在群聊都需带 dxx  前缀，避免群友闲聊误触发；例如：\n"
-    "        dxx 平原  dxx 警报  dxx 裂缝  dxx 计划  dxx 监控警报  dxx 停止全部监控\n"
-    "        （@机器人 也能直接用，此时不用打 dxx ，回复和监控推送都会 @ 你）\n"
-    "        ★ 例外：直接发「帮助」两个字就出这份菜单，不用加前缀。\n"
-    "        只有「机器人主动推送」的外发监控消息不受此限制（它本来就不是用户指令）。\n"
+    "        例如 @机器人「文字 裂缝」、@机器人「文字 WM Boltor Prime」。\n"
+    "  ⚠️ 群里所有指令都要 @机器人 后接指令，避免群友闲聊误触发；例如：\n"
+    "        @机器人 平原  @机器人 警报  @机器人 裂缝  @机器人 计划  @机器人 监控警报\n"
+    "        @机器人 停止全部监控（回复和监控推送都会 @ 你）。\n"
+    "        ★ 私聊可直接发指令、不用 @；直接发「帮助」两个字随时出这份菜单。\n"
+    "        只有「机器人主动推送」的外发监控消息不是用户指令，不受此限制。\n"
     "  说明：一次全量请求取回全部数据，把【每一条】的结束时刻排序交给唯一主任务；\n"
     "        睡到最快结束那条才查【一次】，查完重排，没到点零请求；\n"
     "        两次请求间隔按 2/3/5 分钟节拍兜底，且每次都守同域名 3~5 秒底线；\n"
@@ -2776,12 +2874,17 @@ def _blocks_for(types, state, filters=None):
 
 
 def handle_query(cmd):
-    """被动查询：直接读缓存秒回；只有【完全没有数据】时才查一次全量。"""
+    """被动查询：读缓存秒回；缓存为空或明显陈旧时先同步补一次全量再渲染。
+
+    「明显陈旧」（11-22 教训）：主任务没起来 / 进程被冻过一阵时，缓存里全是
+    过期条目，照样按「都已结束」回给用户——旧逻辑只有缓存【完全没有数据】才补，
+    有数据但全过期时照回不误。先同步补刷（受单飞锁与节拍约束，不会重复请求）
+    再渲染，保证用户拿到的不会是全过期缓存。
+    """
     if cmd.get("action") == "plan":
         return handle_plan()
     activity_touch()
-    # 先把首次数据补齐再拉起后台主任务，避免两边同时发现「缓存为空」各发一次全量请求
-    if get_state() is None:
+    if _query_cache_stale():
         _run_once()
     ensure_active()
     state = get_state()

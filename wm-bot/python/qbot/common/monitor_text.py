@@ -1,0 +1,169 @@
+"""公共能力层：文本 / 签名 / 标签叶子（参数进返回值出）。
+
+内容来源：2026-11-21 从 ws_monitor.py 机械搬迁，函数体逻辑未改。
+"""
+
+import hashlib
+import re
+
+import worldstate as ws
+
+from . import monitor_state as st, monitor_log as mlog
+
+
+def _col_text(state, t, key):
+    """格式化某栏目；对 fissures / steel / bounty 应用本会话的维度过滤（key 为会话）。"""
+    toks = (st._fissure_filters.get(key) or {}).get(t) if key else None
+    try:
+        return ws.TYPES[t][1](state, toks) if toks else ws.TYPES[t][1](state)
+    except Exception:
+        return ""
+
+def _event_keys(state, t, key=None):
+    """把某栏目的当前条目压成一组稳定键，用来判断「有没有新东西」。
+
+    键里含 expiry（条目的固定结束时刻，不会随刷新漂移）和奖励 / 描述，
+    所以换节点、换奖励、换活动描述都算新条目；倒计时不进键。
+    返回 None 表示本轮取不到可靠数据，调用方应跳过、不动基线。
+    """
+    try:
+        if t == "alerts":
+            out = set()
+            for a in (state.get("alerts") or []):
+                m = a.get("mission") or {}
+                rw = a.get("reward") or {}
+                out.add("|".join(str(x) for x in (
+                    m.get("node"), m.get("type"), m.get("faction"),
+                    ",".join(str(i) for i in (rw.get("items") or [])),
+                    rw.get("credits"), a.get("expiry"))))
+            return out
+        if t == "events":
+            return {"|".join(str(x) for x in (e.get("description"), e.get("expiry")))
+                    for e in (state.get("events") or [])}
+        # 其它栏目没有「条目列表」结构：用稳定化后的整栏文本当一个键，
+        # 粒度粗一些，但任何栏目都能被配成主推。
+        # fissures / steel 应用本会话维度过滤，使过滤后的「内容变化」才判定新增。
+        toks = (st._fissure_filters.get(key) or {}).get(t) if key else None
+        txt = ws.TYPES[t][1](state, toks) if toks else ws.TYPES[t][1](state)
+        return {stable_sig(txt)} if txt else set()
+    except Exception:
+        return None
+
+def _sig(text):
+    """内容签名：用来判断「世界状态有没有变化」，变了才有必要主动推。"""
+    return hashlib.sha1((text or "").encode("utf-8", "ignore")).hexdigest()
+
+def _truncate(s, limit):
+    """按【整行】截断（不切断一条数据、不切坏 UTF-8），并注明被省略。"""
+    s = s or ""
+    if limit <= 0 or len(s.encode("utf-8")) <= limit:
+        return s
+    out, used = [], 0
+    for line in s.split("\n"):
+        need = len(line.encode("utf-8")) + 1
+        if used + need > limit:
+            break                     # 这一行放不下就停，绝不留半行
+        out.append(line)
+        used += need
+    body = "\n".join(out).rstrip()
+    if not body:                      # 连第一行都超限：退化为按字节安全切
+        body = s.encode("utf-8")[:limit].decode("utf-8", "ignore").rstrip()
+    return body + "\n…（监控内容过长已省略，发「监控 <词>」可缩小范围）"
+
+def monitor_label(text):
+    """监控推送图文混排时用的文字标签：返回「【来源监控信息如下】」。
+
+    **只匹配首行**：每个栏目的标题都在首行（「希图斯（地球平原）」「🔄 赏金轮换」
+    「💎 瓦奇娅」…），而正文里会内嵌「赏金 · …」这类跨栏目行——若按全文匹配，
+    平原栏目会被正文里的「赏金」误标成「赏金」，监控全部时好几条全叫赏金、
+    看着像重复。只认首行，每个栏目就能拿到自己的标签。
+
+    规则按 st._MONITOR_LABEL_RULES 顺序（更具体的来源在前），命中第一个即返回；
+    一个都不命中返回通用「【监控信息如下】」。纯关键字匹配，不动任何渲染，原图不变。
+    """
+    text = text or ""
+    head = text.split("\n", 1)[0]
+    low = head.lower()
+    matched = None
+    for keys, source in st._MONITOR_LABEL_RULES:
+        for k in keys:
+            if k and k.lower() in low:
+                matched = source
+                break
+        if matched:
+            break
+    if not matched:
+        # 兜底：直接拿 TYPES 里的栏目规范名去匹配首行（长的优先，避免「赏金」
+        # 抢了「赏金轮换」）。这样以后 TYPES 新增栏目、忘了补规则表时，也不会
+        # 掉进通用标签——本次「突击 / 仲裁」显示成通用标签就是这个坑。
+        for name in st._TYPE_NAMES_LONGEST_FIRST:
+            if name and name in head:
+                matched = name
+                break
+    if not matched:
+        return "【监控信息如下】"
+    # 平原昼夜 = 多个区域拼接而成的组合视图：首行只会落成第一个区域，
+    # 整段出现 ≥2 个区域标题时归为「平原昼夜」，避免和各区域单栏目撞名。
+    if matched in st._REGION_LABELS:
+        hits = sum(1 for r in st._REGION_LABELS if r in text)
+        if hits >= 2:
+            return "【平原昼夜监控信息如下】"
+    return "【%s监控信息如下】" % matched
+
+def _parts_of(state, types, key=None):
+    """按栏目拆分格式化结果，便于附带时精确剔除重复栏目（顺序按 TYPES 展示序）。
+
+    key：会话键；提供时 fissures / steel 会应用该会话的维度过滤。
+    """
+    out = []
+    for t in ws.TYPES:
+        if t not in types:
+            continue
+        txt = _col_text(state, t, key)
+        if txt:
+            out.append((t, txt))
+    return out
+
+def _pick(p, covered):
+    """从暂存记录里挑出本次要附带的内容（剔除已被本次查询覆盖的栏目）。"""
+    parts = p.get("parts")
+    if parts:
+        keep = [(t, x) for t, x in parts if not (covered and t in set(covered))]
+        if not keep:
+            return ""
+        return "\n\n".join(x for _, x in keep)
+    # 兼容没有 parts 的旧结构（例如测试直接塞进来的）
+    have = set(p.get("types") or ())
+    if covered and have and have <= set(covered):
+        return ""
+    return p.get("text") or ""
+
+def stable_sig(text):
+    """【周期推送专用】剔除倒计时后再签名。
+
+    卡片里每条都带「剩余：5分30秒」，用原文签名的话每 10 秒都变，
+    「内容不变不重发」这道闸形同虚设，实际会每 5 分钟固定刷一条。
+    把时长串换成 <T> 后，只有条目增删 / 奖励变化 / 状态变化才会触发推送。
+    """
+    return _sig(st._DURATION.sub("<T>", text or ""))
+
+def _expiries_from(value):
+    """从 state 里某个栏目的原始值中抽所有 expiry（绝对秒）。结构多样，统一兜底。"""
+    out = []
+    if isinstance(value, dict):
+        e = value.get("expiry")
+        if isinstance(e, (int, float)) and e > 0:
+            out.append(float(e))
+        for v in value.values():
+            if isinstance(v, dict):
+                e2 = v.get("expiry")
+                if isinstance(e2, (int, float)) and e2 > 0:
+                    out.append(float(e2))
+    elif isinstance(value, list):
+        for it in value:
+            if isinstance(it, dict):
+                e = it.get("expiry")
+                if isinstance(e, (int, float)) and e > 0:
+                    out.append(float(e))
+    return out
+

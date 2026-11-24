@@ -76,7 +76,7 @@ python run.py
   锁所在文件系统不支持 `flock`（手机共享存储常见）时会降级为无锁并记异常日志，
   不会因此拒绝启动。
 - 日志全部写在【项目外层的日志根】`../logs/<项目名>/`（手机即
-  `/sdcard/Download/logs/dxx-QQbot/`），既不进项目 git 仓库、也不混进私有库数据：
+  `/sdcard/Download/dxx/logs/dxx-QQbot/`），既不进项目 git 仓库、也不混进私有库数据：
   流程日志 `updater_flow.log`、异常日志 `updater_error.log`、
   机器人收发日志 `bot_flow.log`、链路日志 `selfcheck_trace.log`。
   三份流程日志都是当天追加、重启不清空，跨天归档成同目录 `<名字>-YYYY-MM-DD.log`；

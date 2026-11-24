@@ -148,10 +148,92 @@ def build_selfcheck_reply(force_text=False):
 
 
 def build_full_help():
-    """合并全部指令一览：WM 查价/紫卡/翻译 + 世界状态查询/监控/计划 + 每周轮换。"""
-    wm_part = wm.format_reply({"served": "help"})
-    return ("📖 全部指令一览（随时发「帮助」或「?」可再看）\n\n"
-            + wm_part + "\n\n" + worldstate.HELP_TEXT + "\n" + weekly.HELP_TEXT)
+    """全部指令一览：按「怎么发 → 查什么 → 管什么」分区，一条指令一行。
+
+    这是用户唯一会通读的菜单，只放「怎么发、发什么、有什么约定」。
+    数据来源、请求节拍、缓存策略这类实现细节归维护文档，不往菜单里塞
+    （以前把三份 HELP_TEXT 直接拼起来，结果「每周」出现两遍、还夹着
+    「2/3/5 分钟节拍」这种只有维护者关心的段落）。
+    这里列的每条指令都在 parse_* 层验证过能解析，不写用不了的命令。
+    """
+    return (
+        "📖 全部指令一览（随时发「帮助」或「?」可再看）\n"
+        "\n"
+        "🕹 怎么发\n"
+        "  群里：@机器人 后接指令，例「@机器人 裂缝」\n"
+        "  私聊：直接发指令，不用 @\n"
+        "  只想要文字：指令前加「文字」，例「文字 裂缝」（默认发白底卡片图）\n"
+        "  直接发「帮助」两个字，随时看这份菜单\n"
+        "\n"
+        "🌐 世界状态（国际服实时）\n"
+        "  平原        五处时间一起给，各处附自己的赏金\n"
+        "              （希图斯 / 奥布山谷 / 魔胎之境 / 双衍王境 / 扎里曼）\n"
+        "  裂缝        普通裂缝：只列常规星球，按 古→前→中→后→安魂→全能 排序\n"
+        "  钢铁裂缝    钢铁之路裂缝：也只列常规星球\n"
+        "  九重天      比邻星域虚空风暴：独立一栏，同样按遗物等级分组\n"
+        "              ⚠️ 三栏互不包含；九重天只有一份数据，前两栏都不含它\n"
+        "  突击 · 仲裁 · 入侵 · 警报 · 活动\n"
+        "  回廊        本周普通回廊 + 钢铁回廊灵化武器\n"
+        "  赏金        六集团一次给全；单个：「赏金 Ostron」「赏金 坚守者」「赏金 扎里曼」\n"
+        "  赏金轮换    本轮 + 宝库奖励\n"
+        "  商人 · 瓦奇娅 · 特惠 · 电波 · 加成\n"
+        "  信条 · 终幕 · 集团任务 · 信使前哨 · 建造进度 · 新闻\n"
+        "  全部        所有栏目一次给（内容多，适合扫一眼）\n"
+        "  计划        按最快结束排好的队列 + 下次更新时间\n"
+        "  世界        只看这份世界状态说明\n"
+        "\n"
+        "💰 市场行情（Warframe Market）\n"
+        "  WM <物品名>       查在售价，中文名也行（例：WM Boltor Prime / WM 螺钉步枪）\n"
+        "  ZK <武器名>       查紫卡拍卖（例：ZK Tigris）\n"
+        "  ZK <武器名> <词条>  按词条筛价（例：ZK 布拉玛 双爆多）\n"
+        "      词条简写可连写，也可空格分开：\n"
+        "      暴击：双爆 / 爆率 / 爆伤 / 滑暴\n"
+        "      输出：多 / 基伤 / 攻速 / 射速 / 范围 / 穿透 / 弹速\n"
+        "      手感：换弹 / 弹匣 / 弹药 / 后坐 / 触发 / 触发时间\n"
+        "      元素：火 / 冰 / 电 / 毒 / 病毒 / 腐蚀 / 毒气\n"
+        "            磁力 / 辐射 / 爆炸；写「元素」= 命中任一元素\n"
+        "      近战：切割 / 冲击 / 穿刺 / 处决 / 连击 / 重击\n"
+        "      阵营：对G / 对C / 对I\n"
+        "      多个简写=全都要有；价格只按全命中统计\n"
+        "      没有全命中时只回筛选摘要，不拿部分命中冒充完整价\n"
+        "  紫卡分析           @机器人发紫卡截图（或按行发词条文字），出词条评级+评分+价格参考\n"
+        "  翻译 <名称>       中↔英名称互译（例：翻译 螺钉步枪）\n"
+        "  翻译 同步         联网拉一次全量中英词库，之后查询不再联网\n"
+        "  /报错 WM|ZK <名>  数据有误时强制重查（例：/报错 WM Boltor Prime）\n"
+        "\n"
+        "🎁 遗物与掉落\n"
+        "  遗物 后纪B10      这个遗物四档精炼的奖励与概率\n"
+        "  遗物 A1           这个编号分别属于哪些纪\n"
+        "  掉落 <物品>       它出自哪些遗物（含稀有度与概率）\n"
+        "  掉落 布莱顿       制作材料 / 信用点 / 工时\n"
+        "\n"
+        "📅 每周轮换\n"
+        "  每周        本周七项总览（下面六项一次给全）\n"
+        "  科研        深层科研 + 时光科研（关卡 · 派系 · 偏差与变量）\n"
+        "  执刑官      本周 Boss · 源力石 · 三个节点\n"
+        "  沉沦之地    本周楼层与全部挑战\n"
+        "  钢铁商店    Teshin 荣誉商店 8 周循环\n"
+        "  回廊预告    普通 / 钢铁回廊本周与下周\n"
+        "  日历        1999 日历当季挑战与增益\n"
+        "\n"
+        "🔔 监控推送\n"
+        "  监控 裂缝           开启该栏目推送（栏目名换成 警报 / 仲裁 / 平原 … 即可）\n"
+        "  监控 裂缝 后纪      带条件：纪 / 星球 / 任务类型，多条件 AND（连写也行：后纪中断）\n"
+        "  监控                看我自己订阅了哪些栏目\n"
+        "  停止监控            停我自己的全部推送（「关闭监控」「监控关闭」也认）\n"
+        "  停止监控 警报       只停某一栏（可写多个：停止监控 警报 裂缝）\n"
+        "  停止全部监控        清本群所有人的监控 + 开关（只影响本群）\n"
+        "  警报=关闭           直接开关主推（活动=开启 / 九重天=关闭 … 同理）\n"
+        "  主推状态            看当前开关\n"
+        "  ⚠️ 开关前面不要加「监控」二字：「监控警报=关闭」不识别，正确是「警报=关闭」\n"
+        "  ⚠️ 裸「监控 乱词」不会全开，要全开请发「监控全部」\n"
+        "  ★ 警报 / 活动默认主推：出现新条目立即单独推一条；\n"
+        "    刚开监控只记现状、不补发历史，其余栏目内容变了才推\n"
+        "\n"
+        "🛠 其它\n"
+        "  自检        手机端出图 / 字体 / 卡片通道状态排查\n"
+        "  帮助 / ?    这份菜单（群里要 @机器人，或直接发「帮助」二字；「?」需带 @）\n"
+    )
 
 
 # ---------------- 帮助菜单配色：查询指令红、其它指令蓝 ----------------
@@ -163,11 +245,12 @@ HELP_BLUE = (32, 92, 180)     # 其它指令（监控开关 / 停止监控 / 回
 _HELP_QUERY_WORDS = (
     # WM 侧查询
     "WM", "ZK", "紫卡", "翻译", "报错",
-    # 世界状态查询：栏目名 + 总览 / 计划
-    "世界状态", "平原", "希图斯", "奥布山谷", "魔胎之境", "双衍", "扎里曼",
-    "裂缝", "钢铁裂缝", "突击", "仲裁", "入侵", "警报", "活动",
+    # 世界状态查询：栏目名 + 总览 / 计划 / 世界（专项说明）
+    "世界状态", "世界", "平原", "希图斯", "奥布山谷", "魔胎之境", "双衍", "扎里曼",
+    "裂缝", "钢铁裂缝", "九重天", "突击", "仲裁", "入侵", "警报", "活动", "回廊",
     "商人", "瓦奇娅", "特惠", "电波", "加成",
-    "赏金轮换", "赏金", "信条", "终幕", "新闻", "全部", "计划",
+    "赏金轮换", "赏金", "信条", "终幕",
+    "集团任务", "信使前哨", "建造进度", "新闻", "全部", "计划",
     # 遗物 / 掉落来源（官方中文导出）
     "遗物", "掉落", "获取",
     # 每周轮换（社区中文站）
@@ -188,6 +271,15 @@ def help_colors():
     out = {w: HELP_RED for w in _HELP_QUERY_WORDS if w}
     out.update({w: HELP_BLUE for w in _HELP_OTHER_WORDS if w})
     return out
+
+
+def help_colors_no_red():
+    """格子版帮助卡片的配色：文字只保留蓝色，红色留给格子边框。
+
+    卡片改成「每条指令一个红框格子」后，红框已是唯一红色焦点；文字再用红
+    会和边框撞色显得乱，故查询类指令不再染红（回落墨色），仅其它指令保留蓝。
+    """
+    return {w: HELP_BLUE for w in _HELP_OTHER_WORDS if w}
 
 
 # 回复形式前缀：默认按长度自动决定是否出图，也可用前缀强制
@@ -349,11 +441,12 @@ def _card_warn(msg):
 
 
 def maybe_image(text, force_image=False, force_text=False, title=None, colors=None,
-                foot=None):
+                foot=None, grid=False):
     """长文本 → 卡片图片；Pillow/字体缺失、渲染出错都原样返回文本，绝不打断回复。
 
     colors: {昵称: RGB}，只有 WM 行情卡片传，用来给卖家昵称按在线状态上色。
     foot: 自定义卡片页脚提示（遗物/掉落卡片用自己的指引，不套世界状态那套）。
+    grid: True 走自适应多栏布局（帮助菜单等纯清单，左右铺开而非上下拉长）。
     渲染失败时写一条节流日志（5 分钟一次），说明缺 Pillow 还是缺中文字体，
     免得手机端「图片和红蓝灰昵称突然都没了」却查不到原因。
     """
@@ -376,7 +469,7 @@ def maybe_image(text, force_image=False, force_text=False, title=None, colors=No
                 + text)
     try:
         pngs = render_card.render(text, title=title or "星际战甲 · 世界状态",
-                                  colors=colors, foot=foot)
+                                  colors=colors, foot=foot, grid=grid)
     except Exception as e:
         _card_warn(f"卡片渲染异常，改发纯文字: {e}")
         return (f"⚠️【图片渲染异常】{e}（render_card 已存在但出错，多为字体/权限）。\n"
@@ -414,18 +507,20 @@ def attach_monitor(text, ctx=None, covered=None):
 
 
 def finalize(text, ctx=None, force_image=False, force_text=False,
-             title=None, attach=True, covered=None, colors=None, foot=None):
+             title=None, attach=True, covered=None, colors=None, foot=None, grid=False):
     """统一出口：先捎带监控内容，再按配置渲染成卡片（失败自动退回文字）。
 
     covered：本次查询已包含的栏目；监控内容若全被覆盖就不重复附带。
     foot：卡片页脚提示（遗物/掉落的卡片要自己的指引文案）。
+    grid：True 走自适应多栏布局（帮助菜单用，左右铺开而非上下拉长）。
     """
     if not isinstance(text, str) or not text:
         return text
     if attach:
         text = attach_monitor(text, ctx, covered=covered)
     return maybe_image(text, force_image=force_image,
-                       force_text=force_text, title=title, colors=colors, foot=foot)
+                       force_text=force_text, title=title, colors=colors, foot=foot,
+                       grid=grid)
 
 
 def _wm_reply(result, ctx, force_img, force_txt):
@@ -764,7 +859,7 @@ def make_handler(allowed_groups=None, allow_all=False, groups_file=None,
         if _is_global_help(q):
             return finalize(build_full_help(), ctx, force_image=force_img,
                             force_text=force_txt, title="星际战甲 · 全部指令",
-                            colors=help_colors())
+                            colors=help_colors_no_red(), grid=True)
         # 世界状态指令（查询 / 监控 / 停止 / 主推开关）：带前缀才触发
         if is_ws_command(q):
             return handle_ws(q, ctx, force_image=force_img,
@@ -794,7 +889,11 @@ def make_handler(allowed_groups=None, allow_all=False, groups_file=None,
                                  "text": wm.translate_command(cmd["name"])}),
                 ctx, force_image=force_img, force_text=force_txt,
                 title="星际战甲 · 名称翻译")
-        if cmd.get("force"):
+        if cmd.get("stat_groups"):
+            # 带词条筛选：组合太散不宜进缓存，每次现查（拍卖价格时效优先）
+            result = wm.query_riven_filtered(cmd["name"], cmd["stat_groups"],
+                                             cmd.get("stat_label", ""))
+        elif cmd.get("force"):
             # /报错：强制忽略缓存重查一次（同样是单次尝试 + 失败立即报错，不卡 11 分钟）
             result = wm.get_cached_or_refresh(cmd["type"], cmd["name"], force=True)
         else:
@@ -974,9 +1073,11 @@ def handle_ws(text, ctx=None, force_image=False, force_text=False):
             else:
                 conds = "、".join("「%s」" % " ".join(toks)
                                  for toks in filters.values() if toks)
+                kind = ("钢铁之路" if "steel" in filters else
+                        "九重天" if "railjack" in filters else "普通")
                 msg += ("\n🔎 只推送同时满足 %s 的%s条目（其余已忽略）。"
                         "\n💡 想改成整栏推送，再发一次不带条件的「监控 %s」即可。"
-                        % (conds, "钢铁之路" if "steel" in filters else "普通", names))
+                        % (conds, kind, names))
         prio = [t for t in ws_monitor.priority_types() if t in set(cmd["types"])]
         if prio:
             pn = "、".join(worldstate.TYPES[t][0] for t in prio)

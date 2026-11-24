@@ -820,6 +820,124 @@ def riven_slug(name):
     return slugify(stripped)
 
 
+# --------------------- 紫卡词条筛选（ZK <武器> <词条简写>） ---------------------
+# 用户只写中文简写（如「双爆多」），这里翻成 wfm 拍卖里的 url_name。
+# 一个简写可对应多个词条，用「词条组」表示：组内 OR（命中任一即算该组），组间 AND。
+# slug 取自 /v2/riven/attributes 实测值；基伤 / 攻速在拍卖里有新旧两套写法，同时列出兼容。
+RIVEN_STAT_ALIASES = {
+    # 暴击
+    "双爆": [("critical_chance",), ("critical_damage",)],
+    "爆率": [("critical_chance",)],
+    "暴击": [("critical_chance",)],
+    "爆伤": [("critical_damage",)],
+    "暴击伤害": [("critical_damage",)],
+    "滑暴": [("critical_chance_on_slide_attack",)],
+    # 输出核心
+    "多": [("multishot",)],
+    "多重": [("multishot",)],
+    "基伤": [("base_damage_/_melee_damage", "base_damage", "melee_damage")],
+    "伤害": [("base_damage_/_melee_damage", "base_damage", "melee_damage")],
+    # 手感 / 射速
+    "攻速": [("fire_rate_/_attack_speed", "fire_rate", "attack_speed")],
+    "射速": [("fire_rate_/_attack_speed", "fire_rate", "attack_speed")],
+    "换弹": [("reload_speed",)],
+    "弹匣": [("magazine_capacity",)],
+    "弹药": [("ammo_maximum",)],
+    "后坐": [("recoil",)],
+    "范围": [("range",)],
+    "穿透": [("punch_through",)],
+    "弹速": [("projectile_speed",)],
+    # 触发 / 持续
+    "触发": [("status_chance",)],
+    "触发时间": [("status_duration",)],
+    # 物理 / 元素
+    "切割": [("slash_damage",)],
+    "冲击": [("impact_damage",)],
+    "穿刺": [("puncture_damage",)],
+    "火": [("heat_damage",)],
+    "冰": [("cold_damage",)],
+    "电": [("electric_damage",)],
+    "毒": [("toxin_damage",)],
+    "病毒": [("viral",)],
+    "腐蚀": [("corrosive",)],
+    "毒气": [("gas",)],
+    "磁力": [("magnetic",)],
+    "辐射": [("radiation",)],
+    "爆炸": [("blast",)],
+    "元素": [("heat_damage", "cold_damage", "electric_damage", "toxin_damage",
+             "viral", "corrosive", "gas", "magnetic", "radiation", "blast")],
+    # 对阵营
+    "对G": [("damage_vs_grineer",)],
+    "对C": [("damage_vs_corpus",)],
+    "对I": [("damage_vs_infested",)],
+    # 近战
+    "处决": [("finisher_damage",)],
+    "连击": [("combo_duration",)],
+    "重击": [("melee_damage_on_heavy_attack",)],
+}
+
+# 拆分时按长度从长到短匹配，避免「触发」先吃掉「触发时间」。
+_RIVEN_STAT_KEYS = sorted(RIVEN_STAT_ALIASES, key=len, reverse=True)
+
+
+def _peel_riven_stat_aliases(token):
+    """从词条串尾部反复剥最长的中文简写。
+
+    参数：token = 末尾一段文本（如「双爆多」）。
+    返回：(剩余前缀, 简写列表)；一个都剥不掉时返回 (token, [])。
+    """
+    rest = token or ""
+    picked = []
+    while rest:
+        for key in _RIVEN_STAT_KEYS:
+            if rest.endswith(key):
+                picked.insert(0, key)
+                rest = rest[:-len(key)]
+                break
+        else:
+            break
+    return rest, picked
+
+
+def split_riven_stat_filter(text):
+    """把「武器名 + 词条简写」拆开：ZK 布拉玛 双爆多 → 布拉玛 / 双爆多。
+
+    参数：text = ZK 后面的整串（可空格分隔，也可连写）。
+    返回：(武器名, 词条组列表, 简写标签)；没带词条时返回 (原文, [], "")。
+    副作用：无，只查本地中英词库。
+    安全性：剥完后武器名翻不出中文名时不拆，保持「ZK <武器名>」原有行为，
+            避免把「寒冰」这类以简写字结尾的武器名误剥成词条。
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return raw, [], ""
+    # 注意：这里不能先用 translate_zh_to_en(整串) 判断「整串就是武器名」——
+    # 它按子串最长匹配，「布拉玛 双爆多」会被翻成 Bramma，词条就永远拆不出来。
+    tokens = raw.split()
+    picked = []
+    while tokens:
+        rest, keys = _peel_riven_stat_aliases(tokens[-1])
+        if not keys:
+            break
+        picked = keys + picked
+        if rest:
+            tokens[-1] = rest
+            break
+        tokens.pop()
+    weapon = " ".join(tokens).strip()
+    if not picked or not weapon:
+        return raw, [], ""
+    if is_cjk(weapon) and not translate_zh_to_en(weapon):
+        return raw, [], ""
+    groups, seen = [], set()
+    for key in picked:
+        for group in RIVEN_STAT_ALIASES[key]:
+            if group not in seen:          # 「双爆 爆率」这类重复词条只算一次
+                seen.add(group)
+                groups.append(group)
+    return weapon, groups, "+".join(picked)
+
+
 # --------------------- 卖家在线状态：排序 / 可联系性 ---------------------
 # WM 返回的每条订单 / 拍卖都带卖家状态：ingame（游戏中）、online（在线）、offline（离线）。
 # 离线卖家的报价常常是几个月前挂的，号可能早已 2035（封禁）或弃坑——价格看着低却根本买不到。
@@ -952,7 +1070,16 @@ def fetch_item(name):
         "请用 WM 上的完整物品名，例如 Boltor Prime Set / Boltor Prime Blueprint / Saryn Prime Systems")
 
 
-def fetch_riven(name):
+def fetch_riven(name, stat_groups=None, stat_label=""):
+    """拉某把武器的紫卡拍卖，可按词条组筛选。
+
+    参数：name = 武器英文名；
+          stat_groups = 词条组列表（每组是 url_name 元组，组内 OR、组间 AND），
+                        None / 空表示不筛词条（老行为）；
+          stat_label = 用户输入的简写标签（只用于回复里展示筛选条件）。
+    返回：与 fetch_item 同结构的 dict，另含 filterNote（筛选摘要，不筛时没有该键）。
+    副作用：发一次网络请求到 api.warframe.market（经同域名 3~5 秒节流）。
+    """
     if SOURCE == "mock":
         pace_gate("api.warframe.market")   # 离线演示也遵守同域名 3~5 秒礼貌间隔（演示真实行为）
         return mock_fetch("riven", name)
@@ -964,6 +1091,7 @@ def fetch_riven(name):
     if not auctions:
         raise RuntimeError(f"「{name}」当前无紫卡拍卖")
     rows = []
+    scanned = 0                     # 该武器有有效价格的拍卖条数（词条筛前）
     for a in auctions:
         if a.get("closed"):          # 已流拍的拍卖挂着也没意义，直接跳过
             continue
@@ -979,12 +1107,41 @@ def fetch_riven(name):
             "bidOnly": buyout is None,      # 只有起拍价、没有一口价：不是能直接买到的价
         }
         row.update(_status_info(ow.get("status"), ow.get("last_seen")))
+        scanned += 1
+        if stat_groups:
+            # 拍卖词条自带 url_name，直接按简写对应的 slug 集合判命中，不依赖归一化表。
+            attr_names = {str(x.get("url_name", "")).lower()
+                          for x in ((a.get("item") or {}).get("attributes") or [])}
+            hit = sum(1 for g in stat_groups if attr_names & set(g))
+            if hit == 0:
+                continue
+            row["hitCount"] = hit
         rows.append(row)
+    filter_note = ""
+    if stat_groups:
+        full = [r for r in rows if r.get("hitCount", 0) >= len(stat_groups)]
+        partial = [r for r in rows if r.get("hitCount", 0) < len(stat_groups)]
+        note = f"筛选：{stat_label or '指定词条'}（全命中 {len(full)} 条"
+        if partial:
+            cheap = ([r["price"] for r in partial if not r.get("bidOnly")]
+                     or [r["price"] for r in partial])
+            note += f"；部分命中 {len(partial)} 条，最低 {min(cheap)} 铂金"
+        note += f"；该武器在售 {scanned} 条）"
+        filter_note = note
+        rows = full
+        if not rows:
+            # 全命中为空：宁可只报筛选摘要，也不拿「部分命中」的最低价冒充足价。
+            return {
+                "price": None, "median": None, "unit": "铂金", "count": 0,
+                "orders": [], "stats": {}, "priceBasis": "none",
+                "url": f"https://warframe.market/auctions/riven/{slug}",
+                "filterNote": filter_note,
+            }
     if not rows:
         raise RuntimeError(f"「{name}」拍卖无有效价格")
     rows, stats, samples, basis = _finish_rows(rows)
     prices = [r["price"] for r in samples]
-    return {
+    result = {
         "price": prices[0],
         "median": int(statistics.median(prices)),
         "unit": "铂金",
@@ -994,6 +1151,34 @@ def fetch_riven(name):
         "priceBasis": basis,
         "url": f"https://warframe.market/auctions/riven/{slug}",   # WM 网页（紫卡拍卖页）
     }
+    if filter_note:
+        result["filterNote"] = filter_note
+    return result
+
+
+def query_riven_filtered(name, stat_groups, stat_label=""):
+    """ZK <武器> <词条>：带词条筛选的紫卡查询（现查，不走查询缓存）。
+
+    参数：name = 武器名（中英均可）；stat_groups = 词条组；stat_label = 简写标签（展示用）。
+    返回：与 query 同结构的 result（served=fresh / error）。
+    副作用：发一次 wm 网络请求；不读写 cache.json——带词条的组合太散，缓存只会串味。
+    """
+    en_name, zh_disp, err = resolve_query_name(name)
+    if err:
+        return {"served": "error", "entry": None, "error": True,
+                "errorMsg": err, "retrying": False, "permanent": True}
+    try:
+        data = fetch_riven(en_name, stat_groups, stat_label)
+    except Exception as exc:
+        return {"served": "error", "entry": None, "error": True,
+                "errorMsg": str(exc), "retrying": False, "permanent": True}
+    entry = {
+        "type": "riven", "name": en_name, "zh": zh_disp, "data": data,
+        "source": data.get("url") or API,
+        "lastUpdated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "ts": int(time.time() * 1000), "status": "ok",
+    }
+    return {"served": "fresh", "entry": entry, "en": en_name, "zh": zh_disp}
 
 
 # --------------------- 后台刷新状态锁（0/1 文件） ---------------------
@@ -1158,6 +1343,10 @@ def query(text_or_cmd, force=False):
         cmd = parse_command(text_or_cmd)
         if not cmd:
             return {"served": "help"}
+        if cmd.get("stat_groups"):
+            # 带词条筛选：与 QQ 侧同一实现（现查、不进缓存）
+            return query_riven_filtered(cmd["name"], cmd["stat_groups"],
+                                        cmd.get("stat_label", ""))
         type_ = cmd["type"]
         name = cmd["name"]
         force = bool(force) or bool(cmd.get("force"))
@@ -1254,6 +1443,12 @@ get_cached_or_schedule = get_cached_or_refresh
 
 # ----------------------------- 指令解析 -----------------------------
 def parse_command(text):
+    """解析一条聊天指令。
+
+    参数：text = 用户原始文本（可带 /报错 前缀）。
+    返回：{"type": "riven|item|translate", "name": 查询名, "force": bool}；
+          紫卡带词条简写时另含 stat_groups / stat_label（name 只留武器名）；无法解析返回 None。
+    """
     t = (text or "").strip()
     force = False
     low = t.lower()
@@ -1283,7 +1478,15 @@ def parse_command(text):
         name = re.sub(rf"^{p}\s*", "", name, flags=re.I).strip()
     if not name:
         return None
-    return {"type": type_, "name": name, "force": force}
+    cmd = {"type": type_, "name": name, "force": force}
+    if type_ == "riven":
+        # 词条简写只对紫卡有意义：拆出武器名与词条组，命令本身仍按武器查。
+        weapon_name, stat_groups, stat_label = split_riven_stat_filter(name)
+        if stat_groups:
+            cmd["name"] = weapon_name
+            cmd["stat_groups"] = stat_groups
+            cmd["stat_label"] = stat_label
+    return cmd
 
 
 # 卖家状态 → 卡片里「昵称」的颜色（用户要求：游戏中红、在线蓝、离线灰）。
@@ -1313,6 +1516,12 @@ def _body_lines(result, entry):
     orders = d.get("orders", [])
     st = d.get("stats") or {}
     lines = [name_line]
+    if d.get("filterNote"):
+        lines.append(d["filterNote"])
+    if not orders and d.get("filterNote"):
+        # 带词条筛选但无全命中：只回筛选摘要，不摆空列表、也不拿部分命中的低价冒充足价。
+        lines.append("没有同时满足全部词条的挂单：少写一个词条再查，或用「紫卡分析」看粗略参考价")
+        return lines
     head = f"WM 在售（共 {d.get('count', len(orders))} 条"
     bits = [f"{STATUS_MARK[k]}{STATUS_TEXT[k]} {st[k]}"
             for k in ("ingame", "online", "offline") if st.get(k)]
@@ -1437,14 +1646,22 @@ def format_reply(result):
         return result.get("text", "")
     if result.get("served") == "help":
         return (
-            "指令格式（群内交互查询需带前缀 dxx ，防群聊误触发）：\n"
-            "  dxx WM <物品名>      查物品（WM 英文名如 dxx WM Boltor Prime；也支持中文名）\n"
-            "  dxx ZK <武器名>      查紫卡 Riven（WM 英文名如 dxx ZK Tigris）\n"
-            "  dxx 翻译 <名称>      中↔英名称翻译（如 dxx 翻译 螺钉步枪）\n"
-            "  dxx 翻译 同步        联网拉全量中英对照词库（一次即可，之后查询不再联网）\n"
-            "  /dxx 报错 WM|ZK <名称>  数据有误，强制再查一次\n"
-            "  注：世界状态查询（平原/警报/裂缝/计划）、监控开关、自检同样需 dxx  前缀\n"
-            "      （@机器人 时不用前缀，直接发指令即可；回复和监控推送都会 @ 你）\n"
+            "指令格式（群里 @机器人 后接指令，直接发即可）：\n"
+            "  @机器人 WM <物品名>      查物品（WM 英文名如 WM Boltor Prime；也支持中文名）\n"
+            "  @机器人 ZK <武器名> [词条]  查紫卡拍卖（如 ZK Tigris）；加词条简写按词条筛价\n"
+            "                             例：ZK 布拉玛 双爆多 / ZK Tigris 双爆 多\n"
+            "                             简写可连写，也可空格分开：\n"
+            "                               暴击：双爆/爆率/爆伤/滑暴\n"
+            "                               输出：多/基伤/攻速/射速/范围/穿透/弹速\n"
+            "                               手感：换弹/弹匣/弹药/后坐/触发/触发时间\n"
+            "                               元素：火/冰/电/毒/病毒/腐蚀/毒气/磁力/辐射/爆炸\n"
+            "                               近战：切割/冲击/穿刺/处决/连击/重击；阵营：对G/对C/对I\n"
+            "                             多个简写=全都要有；价格只按全命中统计\n"
+            "  @机器人 翻译 <名称>      中↔英名称翻译（如 翻译 螺钉步枪）\n"
+            "  @机器人 翻译 同步        联网拉全量中英对照词库（一次即可，之后查询不再联网）\n"
+            "  @机器人 报错 WM|ZK <名称>  数据有误，强制再查一次\n"
+            "  注：世界状态查询（平原/警报/裂缝/计划）、监控开关、自检同样 @机器人 直接发；\n"
+            "      @机器人 时回复和监控推送都会 @ 你；私聊可直接发指令、无需 @；\n"
             "      （「帮助」是例外：直接发帮助两个字就能看这份菜单）；\n"
             "      只有「机器人主动推送」的外发监控消息不受此限制；\n"
             "      wiki 页面的获取方式/锻造材料等正文机器人抓不到，回复里会给两个 wiki 链接，请自己点开看。"

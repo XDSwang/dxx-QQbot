@@ -1,0 +1,228 @@
+"""紫卡分析动作层（执行层）。
+
+每个函数只做一件最小能力：下载图片 / OCR 识别 / 文本解析 / 生成编码 /
+词条评分 / 拍卖比价。流程判断与调度在 riven_flow 组合层。
+"""
+
+import json
+import re
+import time
+import urllib.request
+from pathlib import Path
+
+from ..common import riven_common
+
+_RECV_DIR = Path(__file__).resolve().parents[2] / "data" / "riven_recv"
+
+
+def riven_actions_download_image(image_url, seq=None):
+    """作用：下载 QQ 附件图片到本地待识别目录（副作用：写本地文件）。
+
+    参数：image_url = 事件 attachments[].url；seq = 用于文件名的序号，缺省用时间戳。
+    返回：本地图片路径（Path）；失败抛异常。
+    """
+    _RECV_DIR.mkdir(parents=True, exist_ok=True)
+    name = f"{seq or int(time.time() * 1000)}.jpg"
+    dest = _RECV_DIR / name
+    req = urllib.request.Request(image_url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        dest.write_bytes(resp.read())
+    return dest
+
+
+def riven_actions_parse_text(raw_text):
+    """作用：从 OCR/用户文本里解析出武器名（含紫卡前后缀）与词条数值（结构化）。
+
+    词条按结构判定（不依赖词库）：符号(+/-/x，可省)+数字+分隔符(%/单位/噪声)+中文名，
+    如 `+93.8% 触发几率`、`+2.3攻击范围`（OCR 漏单位）、`x0.59 对 Corpus 的伤害`。
+    slug 认不出时为 None 仍保留词条（用 OCR 原文展示、给默认评分），绝不因词库丢弃。
+    武器名取首行含中文/连续字母的行（跳过纯数字 OCR 噪声），并把 `-` 结尾的
+    断裂紫卡名与下一行短 ASCII 续行合并（如「托里德Crita-」+「caritis」）。
+
+    参数：raw_text = 原始文本（紫卡卡面文字或手打词条）。
+    返回：dict，含 weapon(str)、weapon_zh(str)、stats(list[{name,slug,value,positive}])；
+          解析不到 weapon 为 None。
+    """
+    raw_lines = [ln.strip() for ln in (raw_text or "").splitlines() if ln.strip()]
+    # OCR 常把卡面顶部紫卡名拆成两行（「托里德Crita-」+「caritis」），先把续行拼回；
+    # 只在以连字符结尾的行后拼接短纯 ASCII 续行，避免吞掉下面的词条或段位行。
+    lines = []
+    i = 0
+    while i < len(raw_lines):
+        cur = raw_lines[i]
+        if (i + 1 < len(raw_lines) and re.search(r"[-－—]\s*$", cur)
+                and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9·\-']{1,29}", raw_lines[i + 1])):
+            lines.append(cur + raw_lines[i + 1])
+            i += 2
+        else:
+            lines.append(cur)
+            i += 1
+    # 卡面第一行通常是「武器名 + 紫卡前缀后缀」，如「斯特朗 Crita-hexacan」。
+    weapon = None
+    # 词条按「结构」判定，不依赖词库：符号(+/-/x/×，可省) + 数字 + 分隔符
+    # (% / 单位 m·米·秒 / OCR 噪声 √· / 空白) + 中文词条名。只要结构对就算一条，
+    # 词条名认不认得出（slug 是否为 None）都不影响——新词条会越来越多，不能靠
+    # 词库决定一条词条是否存在。分隔符用贪婪匹配，把「米/秒」这类中文单位也吞掉。
+    stat_re = re.compile(
+        r"^([+\-x×]?\s*[\d.]+)\s*(?:%|m|M|米|秒|√|·|×|x|[.\s])*([\u4e00-\u9fff][^\n]*)$")
+    stats = []
+    for ln in lines:
+        m = stat_re.match(ln)
+        if weapon is None:
+            # 武器名候选必须含中文或至少 2 个连续英文字母；纯数字/符号行（如 OCR
+            # 噪声「18-」）跳过，否则会占住武器名位置，真名反而显示不出来。
+            looks_like_name = bool(re.search(r"[\u4e00-\u9fff]", ln)
+                                   or re.search(r"[A-Za-z]{2,}", ln))
+            if looks_like_name and not m:
+                weapon = ln
+                continue
+        if m:
+            value_text, attr_text = m.group(1).strip(), m.group(2).strip()
+            try:
+                value = float(value_text.replace("+", "").replace("×", "")
+                              .replace("x", "").replace("X", ""))
+            except ValueError:
+                continue
+            is_multiplier = value_text.lstrip().startswith(("x", "×", "X"))
+            slug = riven_common.riven_common_normalize_attr(attr_text)
+            # 倍率写法 x<1 是减益（如伤害×0.59），x>1 是增益；普通 +- 写法按符号判。
+            positive = (value >= 1.0) if is_multiplier else (value >= 0)
+            stats.append({
+                "name": attr_text, "slug": slug, "value": value,
+                "positive": positive,
+            })
+    # 卡面首行常是「中文名 + 英文前后缀」（如「斯特朗 Crita-hexacan」），
+    # 取纯中文段给下游做中英武器名映射（wfm 拍卖用英文 slug）。
+    weapon_zh = None
+    if weapon:
+        mzh = re.search(r"[\u4e00-\u9fff]{2,}", weapon)
+        if mzh:
+            weapon_zh = mzh.group(0)
+    return {"weapon": weapon, "weapon_zh": weapon_zh, "stats": stats, "raw": raw_text}
+
+
+def riven_actions_build_encoding(parsed, weapon_slug):
+    """作用：按 RMEncoding2.0 把解析结果编码成极镜深链（备用展示用）。
+
+    参数：parsed = riven_actions_parse_text 的结果；weapon_slug = 武器英文 slug。
+    返回：极镜 URL 字符串；缺武器/词条时返回 None。
+    """
+    if not weapon_slug or not parsed.get("stats"):
+        return None
+    # 属性缩写表（RMEncoding2.0 官方表）中 slug → 单字符缩写
+    code_map = {
+        "critical_chance": "0", "critical_damage": "1", "status_chance": "2",
+        "status_duration": "3", "heat_damage": "4", "cold_damage": "5",
+        "toxin_damage": "6", "electric_damage": "7", "impact_damage": "8",
+        "puncture_damage": "9", "slash_damage": "A", "damage_vs_corpus": "C",
+        "damage_vs_infested": "I", "damage_vs_grineer": "G", "base_damage": "D",
+        "multishot": "S", "fire_rate": "R", "magazine_capacity": "L",
+        "reload_speed": "F", "punch_through": "P", "zoom": "H",
+    }
+    props = []
+    for st in parsed["stats"]:
+        code = code_map.get(st.get("slug"))
+        if not code:
+            continue
+        val = int(round(abs(st["value"]) * 10))
+        sign = "-" if st["value"] < 0 else ""
+        # base62 简易编码（值通常 < 62*62，够用）
+        digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+        s = ""
+        while val:
+            s = digits[val % 62] + s
+            val //= 62
+        props.append(code + sign + (s or "0"))
+    if not props:
+        return None
+    body = f"{weapon_slug}|||{'.'.join(props)}"   # 无后缀/段位/重洗信息，留空占位
+    import base64
+    token = base64.b64encode(body.encode()).decode()
+    return f"https://riven.im/riven/{token}"
+
+
+def riven_actions_score(parsed):
+    """作用：给整张紫卡按词条组合评分（0~100）与评级（S/A/B/C/D）。
+
+    参数：parsed = riven_actions_parse_text 的结果。
+    返回：dict，含 score(int)、rank(str)、lines(list[str]) 逐条评级说明。
+    """
+    lines = []
+    score = 0.0
+    for st in parsed.get("stats", []):
+        slug, value = st.get("slug"), st.get("value", 0)
+        positive = st.get("positive", True)
+        grade = riven_common.riven_common_attr_grade(slug, positive)
+        # 展示用标准中文名（反查词库），替掉 OCR 错字；反查不到沿用原文。
+        shown = riven_common.riven_common_slug_to_zh(slug, st["name"])
+        # 单位按词条走：攻击范围 / 穿透是米、连击持续时间是秒，其余按百分比。
+        unit = riven_common.riven_common_attr_unit(slug)
+        lines.append(f"{shown} {value:+.1f}{unit} → {grade}")
+        if positive:
+            # 正面：评级基础分 × 数值幅度系数（roll 越接近满值分越高，封顶 1.2 倍）。
+            base = {"T1": 22, "T2": 15, "一般": 8, "未知": 5}.get(grade, 5)
+            ref = riven_common.riven_common_attr_ref_value(slug)
+            ratio = min(abs(value) / ref, 1.2) if ref else 1.0
+            score += base * ratio
+        else:
+            # 负面：好负幅度越大越好（接近满值加分），致命负幅度越大扣越多。
+            base = {"好负": 12, "一般负": 3, "致命负": -12}.get(grade, 0)
+            if base > 0:
+                ref = riven_common.riven_common_attr_ref_value(slug)
+                score += base * min(abs(value) / ref, 1.2) if ref else base
+            else:
+                score += base
+    score = max(0, min(100, int(round(score))))
+    rank = "S" if score >= 80 else "A" if score >= 60 else "B" if score >= 40 else "C" if score >= 20 else "D"
+    return {"score": score, "rank": rank, "lines": lines}
+
+
+def riven_actions_match_price(parsed, auctions, weapon_slug=None):
+    """作用：从累积拍卖池里过滤同武器挂单，按命中词条数分级给价格参考。
+
+    参数：parsed = 解析结果；auctions = wfm 累积拍卖池；
+          weapon_slug = 武器英文 slug（由组合层用中英词库解析得到，优先用它匹配）。
+    返回：dict — matched/prices/weapon_count（兼容旧字段），另含 full(全词条命中)、
+          partial(部分命中) 两级各自的 count/median/low/high；无命中 matched=0。
+    """
+    import statistics
+
+    weapon = (parsed.get("weapon") or "").lower()
+    wanted_slugs = {s["slug"] for s in parsed.get("stats", []) if s.get("slug")}
+    full_prices, partial_prices = [], []
+    weapon_count = 0
+    for a in auctions or []:
+        item = a.get("item") or {}
+        wname = str(item.get("weapon_url_name", "")).lower()
+        if weapon_slug:
+            if wname != weapon_slug.lower():
+                continue
+        elif weapon and weapon not in wname and wname not in weapon:
+            continue
+        weapon_count += 1
+        attrs = {str(x.get("url_name", "")).lower() for x in item.get("attributes", [])}
+        hit = len(wanted_slugs & attrs) if wanted_slugs else 0
+        # 无目标词条时无法分级，不纳入价格参考。
+        if not wanted_slugs or hit == 0:
+            continue
+        price = a.get("buyout_price")
+        if price is None:
+            price = a.get("starting_price")
+        if isinstance(price, (int, float)):
+            target = full_prices if hit == len(wanted_slugs) else partial_prices
+            target.append(int(price))
+
+    def _level(prices):
+        if not prices:
+            return {"count": 0, "median": None, "low": None, "high": None}
+        prices = sorted(prices)
+        return {"count": len(prices), "median": int(statistics.median(prices)),
+                "low": prices[0], "high": prices[-1]}
+
+    full, partial = _level(full_prices), _level(partial_prices)
+    # 兼容字段：优先给全命中价，没有再退部分命中。
+    compat = full_prices or partial_prices
+    return {
+        "matched": len(compat), "prices": compat[:10], "weapon_count": weapon_count,
+        "full": full, "partial": partial,
+    }

@@ -539,48 +539,77 @@ def self_syntax_ok():
     return True
 
 
-def service_code_fingerprint(service):
-    """服务代码指纹：entry 所在目录顶层 .py 的 mtime_ns+size 拼接，scp 覆盖即变。
+# 服务代码扫描时忽略的目录：运行时数据（updater 单独迁移）与缓存，不参与指纹/自检
+CODE_SCAN_EXCLUDE_DIRS = frozenset(("data", "__pycache__", "归档", "手机日志"))
+
+
+def service_code_files(service):
+    """列出服务代码目录下所有纳入指纹/自检的 .py（递归子目录，排除运行时与缓存）。
 
     参数：service —— services.json 的一项，用它的 entry 定位代码目录。
-    返回：按文件名排序拼成的指纹串；目录 / 文件读不到时记 missing，不抛异常。
-    只取顶层 .py，不碰 data/ 下的运行时数据（那些由 updater 单独迁移）。
-    副作用：只读 stat，不改文件、不重启任何进程。
+    返回：按相对路径排序的 Path 列表；目录读不到返回空列表，不抛异常。
+    排除 CODE_SCAN_EXCLUDE_DIRS 中的目录（data/ 运行数据、__pycache__ 缓存等）：
+    三层拆分后子目录也是代码，必须纳入，否则改子目录不触发重启。
+    副作用：只读遍历，不改文件。
     """
     code_dir = (HERE / service.entry).parent
     try:
-        names = sorted(p.name for p in code_dir.glob("*.py"))
+        candidates = list(code_dir.rglob("*.py"))
     except OSError:
+        return []
+    files = []
+    for path in candidates:
+        try:
+            rel = path.relative_to(code_dir)
+        except ValueError:
+            continue
+        if any(part in CODE_SCAN_EXCLUDE_DIRS for part in rel.parts[:-1]):
+            continue
+        files.append(path)
+    return sorted(files, key=lambda p: str(p.relative_to(code_dir)))
+
+
+def service_code_fingerprint(service):
+    """服务代码指纹：entry 目录下所有 .py（含子目录）的 mtime_ns+size 拼接。
+
+    参数：service —— services.json 的一项，用它的 entry 定位代码目录。
+    返回：按相对路径排序拼成的指纹串；目录 / 文件读不到时记 missing，不抛异常。
+    三层拆分后子目录也纳入；不碰 data/ 下的运行时数据（那些由 updater 单独迁移）。
+    副作用：只读 stat，不改文件、不重启任何进程。
+    """
+    code_dir = (HERE / service.entry).parent
+    files = service_code_files(service)
+    if not files and not code_dir.is_dir():
         return "dir:missing"
     parts = []
-    for name in names:
+    for path in files:
+        rel = path.relative_to(code_dir)
         try:
-            st = (code_dir / name).stat()
-            parts.append("%s:%s:%s" % (name, st.st_mtime_ns, st.st_size))
+            st = path.stat()
+            parts.append("%s:%s:%s" % (rel, st.st_mtime_ns, st.st_size))
         except OSError:
-            parts.append(name + ":missing")
+            parts.append("%s:missing" % rel)
     return "|".join(parts)
 
 
 def service_code_syntax_ok(service):
-    """服务代码语法自检：重启前编译代码目录所有顶层 .py，有语法错就不换进程。
+    """服务代码语法自检：重启前编译代码目录所有 .py（含子目录），有语法错就不换进程。
 
     参数：service —— services.json 的一项，用它的 entry 定位代码目录。
     返回：全部可编译 True；任一读不到 / SyntaxError False（并写异常日志）。
     副作用：只读 + compile，不改文件；失败时调用 updater.elog 写异常日志。
     """
     code_dir = (HERE / service.entry).parent
-    try:
-        names = sorted(p.name for p in code_dir.glob("*.py"))
-    except OSError:
+    files = service_code_files(service)
+    if not files and not code_dir.is_dir():
         updater.elog("服务代码校验失败，保持旧进程运行", "代码目录读不到: %s" % service.entry)
         return False
-    for name in names:
-        path = code_dir / name
+    for path in files:
         try:
-            compile(path.read_text(encoding="utf-8"), name, "exec")
+            compile(path.read_text(encoding="utf-8"), str(path.relative_to(code_dir)), "exec")
         except (OSError, SyntaxError) as e:
-            updater.elog("服务代码校验失败，保持旧进程运行", "%s %s" % (name, e))
+            updater.elog("服务代码校验失败，保持旧进程运行",
+                         "%s %s" % (path.relative_to(code_dir), e))
             return False
     return True
 
@@ -946,7 +975,13 @@ def _broadcast_update(text, cfg_path, data_dir):
 
 
 def check_notify_inbox():
-    """手机侧看门狗：读 BOT_DATA_DIR/notify_inbox.json，有消息则复用 _broadcast_update 推到授权群并删除标记。参数：无；返回是否处理了一条。副作用：读/删标记文件、触发群广播；仅在标记存在时动作，整段 try/except 包裹，绝不影响现有同步逻辑。前置：标记由 PC 端 sync_push.py 经 SSH 写入 BOT_DATA_DIR。"""
+    """手机侧看门狗：读 notify_inbox.json，有消息则推到授权群并删除标记。
+
+    参数：无；返回是否处理了一条。
+    副作用：读/删标记文件、触发群广播；仅在标记存在时动作，整段 try/except
+    包裹，绝不影响现有同步逻辑。前置：标记由 PC 端 sync_push.py 经 SSH 写入
+    BOT_DATA_DIR。
+    """
     inbox = BOT_DATA_DIR / "notify_inbox.json"
     if not inbox.exists():
         return False
@@ -1195,7 +1230,7 @@ def clean_logs_daily():
             return False
     except OSError:
         pass                                  # 首跑没有状态文件，继续往下清
-    common_dir = HERE.parent / "common"
+    common_dir = HERE.parent / "autostart" / "common"
     if not (common_dir / "log_cleaner.py").is_file():
         return False
     try:

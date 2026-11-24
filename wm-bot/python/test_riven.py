@@ -1,0 +1,440 @@
+"""紫卡分析离线单元测试：解析 / 评分 / 比价 / 触发意图判定。
+
+不联网、不需要模型；用构造文本验证动作层与入口意图判定逻辑。
+"""
+import os
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+from qbot.actions import riven_actions as actions
+from qbot.common import riven_common as common
+from qbot.flows import official_flow
+
+
+class TestParse(unittest.TestCase):
+    def test_parse_card_text(self):
+        text = "斯特朗 Crita-hexacan\n+93.8% 触发几率\n+110.1% 暴击几率\n-59% 对 Corpus 的伤害"
+        parsed = actions.riven_actions_parse_text(text)
+        self.assertEqual(parsed["weapon_zh"], "斯特朗")
+        self.assertEqual(len(parsed["stats"]), 3)
+        self.assertEqual(parsed["stats"][0]["slug"], "status_chance")
+        self.assertEqual(parsed["stats"][-1]["slug"], "damage_vs_corpus")
+        self.assertFalse(parsed["stats"][-1]["positive"])
+
+    def test_weapon_name_with_noise_line_and_split_suffix(self):
+        # 真机 onnx OCR：第一行是噪声「18-」，紫卡名被拆成「托里德Crita-」+「caritis」。
+        # 噪声不能占用武器名位，且断裂的英文后辍要拼回，否则第一行显示不出紫卡名称。
+        raw = "\n".join([
+            "18-", "托里德Crita-", "caritis", "+185.5%暴击几率",
+            "+111.3%病毒伤害", "+147.2%暴击伤害", "-86.6%投射物速度",
+            "段位13", "O652",
+        ])
+        parsed = actions.riven_actions_parse_text(raw)
+        self.assertEqual(parsed["weapon"], "托里德Crita-caritis")
+        self.assertEqual(parsed["weapon_zh"], "托里德")
+        self.assertEqual(len(parsed["stats"]), 4)
+
+    def test_pure_digit_leading_line_skipped(self):
+        # 纯数字/符号行不能当成武器名（onnx 在卡面左上角常读到「18-」这类）。
+        parsed = actions.riven_actions_parse_text("18-\n斯特朗 Crita-hexacan\n+93.8% 触发几率")
+        self.assertEqual(parsed["weapon"], "斯特朗 Crita-hexacan")
+        self.assertEqual(parsed["weapon_zh"], "斯特朗")
+
+    def test_multiplier_line(self):
+        parsed = actions.riven_actions_parse_text("兰卡\nx0.59 对 Corpus 的伤害")
+        self.assertEqual(len(parsed["stats"]), 1)
+        self.assertEqual(parsed["stats"][0]["value"], 0.59)
+        self.assertFalse(parsed["stats"][0]["positive"])   # 倍率<1 是减益
+
+    def test_ocr_typo_tolerance(self):
+        # OCR 把「触发」读成「触上」也应归一化到 status_chance
+        self.assertEqual(common.riven_common_normalize_attr("触上几率"), "status_chance")
+
+    def test_ocr_missing_char(self):
+        # 漏字（「多重射击」→「多重射」）容错到 multishot
+        self.assertEqual(common.riven_common_normalize_attr("多重射"), "multishot")
+        # 打平距离时按前缀优先：「暴击伤」应是暴击伤害漏字，不是暴击率
+        self.assertEqual(common.riven_common_normalize_attr("暴击伤"), "critical_damage")
+
+    def test_short_word_no_wrong_match(self):
+        # 短词不启用容错，避免「火星」被误判成某个词条
+        self.assertIsNone(common.riven_common_normalize_attr("火星"))
+
+    def test_unit_meter_range_parsed(self):
+        # 攻击范围 / 穿透是按「米」的非百分比词条，卡面不带 %，不能整行丢掉。
+        # 裸数值写法（OCR 漏了单位，真机实测「+2.3攻击范围」）也必须认。
+        for line in ("+1.5 m 攻击范围", "+1.5m 攻击范围", "+1.5米 攻击范围", "+2.3攻击范围"):
+            parsed = actions.riven_actions_parse_text("托里德\n" + line)
+            self.assertEqual(len(parsed["stats"]), 1, line)
+            self.assertEqual(parsed["stats"][0]["slug"], "range", line)
+            self.assertAlmostEqual(parsed["stats"][0]["value"],
+                                   2.3 if "2.3" in line else 1.5, msg=line)
+
+    def test_four_stats_with_bare_range(self):
+        # 真机 4 词条图：攻击范围 OCR 漏了单位符号（+2.3攻击范围），4 条都要解析出来。
+        # 断言重点是「4 行都进 stats」（不再漏行）；新词条「重击效率」的 slug 靠真机
+        # 接口词库缓存归一，本地无缓存时为 None，故这里只校验已知三条 + 总数。
+        raw = "\n".join([
+            "玻之武杖Locti-", "cronitio", "+60.8%攻击速度", "+2.3攻击范围",
+            "+99.4%√电击伤害", "-61.5%重击效率", "段位11", "福", "18",
+        ])
+        parsed = actions.riven_actions_parse_text(raw)
+        slugs = [s["slug"] for s in parsed["stats"]]
+        self.assertEqual(len(slugs), 4, slugs)
+        for want in ("fire_rate", "range", "electric_damage"):
+            self.assertIn(want, slugs)
+        self.assertEqual(parsed["stats"][3]["value"], -61.5)   # 重击效率行保留数值
+
+    def test_non_chinese_noise_line_skipped(self):
+        # 词条名必须是中文结构；纯英文噪声（+1.5 melee foo）不算词条
+        parsed = actions.riven_actions_parse_text("托里德\n+1.5 melee foo")
+        self.assertEqual(parsed["stats"], [])
+
+    def test_unknown_stat_kept_not_dropped(self):
+        # 词库里没有的新词条（如「量子纠缠」）也必须保留为一条，slug=None 用原文展示。
+        # 这是核心约定：按结构判定词条存在，不靠词库认出来才算。
+        parsed = actions.riven_actions_parse_text("托里德\n+88% 量子纠缠\n+50% 暴击伤害")
+        self.assertEqual(len(parsed["stats"]), 2)
+        self.assertIsNone(parsed["stats"][0]["slug"])
+        self.assertEqual(parsed["stats"][0]["name"], "量子纠缠")
+        lines = actions.riven_actions_score(parsed)["lines"]   # slug=None 不能让评分崩
+        self.assertTrue(any("量子纠缠" in ln and "未知" in ln for ln in lines), lines)
+
+    def test_unit_ref_value_is_meter_scale(self):
+        # 满值按米（1.6m）而非 100，否则 +1.5m 在评分里几乎不加分
+        self.assertAlmostEqual(common.riven_common_attr_ref_value("range"), 1.6)
+        self.assertAlmostEqual(common.riven_common_attr_ref_value("punch_through"), 2.4)
+
+    def test_score_line_shows_correct_unit(self):
+        # 展示行不能用死单位：攻击范围应是「+1.5 m」，百分比词条仍是「+93.8%」
+        meter = actions.riven_actions_score(
+            actions.riven_actions_parse_text("托里德\n+1.5m 攻击范围"))["lines"]
+        self.assertTrue(any("+1.5 m" in ln for ln in meter), meter)
+        self.assertFalse(any("+1.5%" in ln for ln in meter), meter)
+        pct = actions.riven_actions_score(
+            actions.riven_actions_parse_text("托里德\n+93.8% 触发几率"))["lines"]
+        self.assertTrue(any("+93.8%" in ln for ln in pct), pct)
+
+
+class TestNormalize(unittest.TestCase):
+    def test_specific_before_generic(self):
+        self.assertEqual(common.riven_common_normalize_attr("对 Corpus 的伤害"),
+                         "damage_vs_corpus")
+        self.assertEqual(common.riven_common_normalize_attr("多重射击"), "multishot")
+        self.assertEqual(common.riven_common_normalize_attr("暴击伤害"), "critical_damage")
+
+    def test_unknown(self):
+        self.assertIsNone(common.riven_common_normalize_attr("火星"))
+
+
+class TestScore(unittest.TestCase):
+    def test_rank_range(self):
+        parsed = actions.riven_actions_parse_text(
+            "斯特朗\n+150% 暴击伤害\n+120% 多重射击\n+100% 基伤")
+        score = actions.riven_actions_score(parsed)
+        self.assertGreaterEqual(score["score"], 0)
+        self.assertLessEqual(score["score"], 100)
+        self.assertIn(score["rank"], ("S", "A", "B", "C", "D"))
+
+
+class TestPrice(unittest.TestCase):
+    def test_filter_weapon_and_attr(self):
+        parsed = actions.riven_actions_parse_text("斯特朗\n+140% 多重射击")
+        auctions = [
+            {"item": {"weapon_url_name": "strun",
+                      "attributes": [{"url_name": "multishot", "value": 141}]},
+             "buyout_price": 1200},
+            {"item": {"weapon_url_name": "lanka",
+                      "attributes": [{"url_name": "multishot", "value": 100}]},
+             "buyout_price": 999},
+            {"item": {"weapon_url_name": "strun",
+                      "attributes": [{"url_name": "zoom", "value": -50}]},
+             "buyout_price": 500},
+        ]
+        price = actions.riven_actions_match_price(parsed, auctions, weapon_slug="strun")
+        self.assertEqual(price["weapon_count"], 2)
+        self.assertEqual(price["matched"], 1)
+        self.assertEqual(price["prices"], [1200])
+
+    def test_full_vs_partial_grading(self):
+        parsed = actions.riven_actions_parse_text("斯特朗\n+100% 多重射击\n+90% 触发几率")
+        auctions = [
+            # 全命中：两条都在
+            {"item": {"weapon_url_name": "strun", "attributes": [
+                {"url_name": "multishot"}, {"url_name": "status_chance"}]},
+             "buyout_price": 1000},
+            # 部分命中：只有一条
+            {"item": {"weapon_url_name": "strun", "attributes": [
+                {"url_name": "multishot"}]},
+             "buyout_price": 300},
+            {"item": {"weapon_url_name": "strun", "attributes": [
+                {"url_name": "multishot"}]},
+             "buyout_price": 500},
+        ]
+        price = actions.riven_actions_match_price(parsed, auctions, weapon_slug="strun")
+        self.assertEqual(price["full"]["count"], 1)
+        self.assertEqual(price["full"]["median"], 1000)
+        self.assertEqual(price["partial"]["count"], 2)
+        self.assertEqual(price["partial"]["median"], 400)
+        self.assertEqual(price["prices"], [1000])   # 兼容字段优先全命中
+
+    def test_no_wanted_stats_no_price(self):
+        parsed = actions.riven_actions_parse_text("斯特朗\n未知词条")
+        parsed["stats"] = []
+        price = actions.riven_actions_match_price(parsed, [
+            {"item": {"weapon_url_name": "strun", "attributes": []}, "buyout_price": 100}
+        ], weapon_slug="strun")
+        self.assertEqual(price["matched"], 0)
+
+
+class TestMerge(unittest.TestCase):
+    def test_merge_dedup_by_id(self):
+        a1 = {"id": "x1", "weapon_url_name": "strun"}
+        a2 = {"id": "x2", "weapon_url_name": "lanka"}
+        pool = common.riven_common_merge_auctions([a1], [a1, a2])
+        self.assertEqual(len(pool), 2)
+        self.assertTrue(all("first_seen" in x for x in pool))
+
+    def test_merge_keeps_old_first_seen(self):
+        import time
+        first = time.time() - 100   # 6 小时内的有效时间戳
+        old = {"id": "x1", "first_seen": first}
+        pool = common.riven_common_merge_auctions([old], [{"id": "x1", "first_seen": first + 50}])
+        self.assertEqual(len(pool), 1)
+        self.assertEqual(pool[0]["first_seen"], first)   # 保留首次见到的时间
+
+    def test_ref_value(self):
+        self.assertEqual(common.riven_common_attr_ref_value("multishot"), 180)
+        self.assertEqual(common.riven_common_attr_ref_value("nonexistent"), 100)
+
+
+class TestScoreMagnitude(unittest.TestCase):
+    def test_high_roll_scores_higher(self):
+        low = actions.riven_actions_parse_text("斯特朗\n+30% 多重射击")
+        high = actions.riven_actions_parse_text("斯特朗\n+100% 多重射击")
+        self.assertGreater(actions.riven_actions_score(high)["score"],
+                           actions.riven_actions_score(low)["score"])
+
+
+class TestDynamicAttrs(unittest.TestCase):
+    """接口词库自动同步：缓存读写、新词条归一化 / 评级 / 满值、内置表优先。不联网。"""
+
+    # 模拟接口返回的最简词库（含本次识别错的复合元素与投射物速度）
+    SAMPLE_ZH = {"暴击伤害": "critical_damage", "多重射击": "multishot",
+                 "病毒伤害": "viral", "投射物速度": "projectile_speed",
+                 "爆炸伤害": "blast", "腐蚀伤害": "corrosive", "伤害": "base_damage_/_melee_damage",
+                 "连击持续时间": "combo_duration"}
+    SAMPLE_META = {"viral": {"unit": "percent", "positive_only": True},
+                   "projectile_speed": {"unit": "percent", "positive_only": False},
+                   "blast": {"unit": "percent", "positive_only": True},
+                   "corrosive": {"unit": "percent", "positive_only": True},
+                   "combo_duration": {"unit": "seconds", "positive_only": True},
+                   "base_damage_/_melee_damage": {"unit": "percent", "positive_only": True}}
+
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        self._tmp = tempfile.TemporaryDirectory()
+        self._cache_path = Path(self._tmp.name) / "attrs.json"
+        self._patch = mock.patch.object(common, "_ATTRS_CACHE", self._cache_path)
+        self._patch.start()
+        self.addCleanup(self._patch.stop)
+        self.addCleanup(self._tmp.cleanup)
+
+    def test_cache_roundtrip(self):
+        common.riven_common_save_attrs((self.SAMPLE_ZH, self.SAMPLE_META))
+        zh, meta = common.riven_common_load_attrs()
+        self.assertEqual(zh["病毒伤害"], "viral")
+        self.assertEqual(meta["viral"]["unit"], "percent")
+
+    def test_slug_to_zh_uses_canonical_name(self):
+        # 反查用接口标准名替掉 OCR 错字，反查不到沿用 fallback
+        common.riven_common_save_attrs((self.SAMPLE_ZH, self.SAMPLE_META))
+        self.assertEqual(common.riven_common_slug_to_zh("viral", "秋病毒伤害"), "病毒伤害")
+        self.assertEqual(common.riven_common_slug_to_zh("projectile_speed", "投身物速度"), "投射物速度")
+        self.assertEqual(common.riven_common_slug_to_zh("nonexistent", "原文"), "原文")
+
+    def test_score_shows_canonical_name_not_ocr_typo(self):
+        # 端到端：OCR 错字解析 → 评分展示行应是标准中文名，不再是错别字
+        common.riven_common_save_attrs((self.SAMPLE_ZH, self.SAMPLE_META))
+        parsed = actions.riven_actions_parse_text("托里德\n+111.3% 秋病毒伤害\n-86.6% 投身物速度")
+        lines = actions.riven_actions_score(parsed)["lines"]
+        self.assertTrue(any("病毒伤害" in ln and "秋病毒" not in ln for ln in lines), lines)
+        self.assertTrue(any("投射物速度" in ln and "投身物" not in ln for ln in lines), lines)
+
+    def test_new_element_normalized(self):
+        common.riven_common_save_attrs((self.SAMPLE_ZH, self.SAMPLE_META))
+        self.assertEqual(common.riven_common_normalize_attr("病毒伤害"), "viral")
+        self.assertEqual(common.riven_common_normalize_attr("投射物速度"), "projectile_speed")
+
+    def test_ocr_typo_on_new_word(self):
+        # 本次真实错字：秋病毒伤害 / 投身物速度，靠子串 + 编辑距离容错命中新词条
+        common.riven_common_save_attrs((self.SAMPLE_ZH, self.SAMPLE_META))
+        self.assertEqual(common.riven_common_normalize_attr("秋病毒伤害"), "viral")
+        self.assertEqual(common.riven_common_normalize_attr("投身物速度"), "projectile_speed")
+
+    def test_builtin_wins_on_conflict(self):
+        # 内置表已有的中文名沿用旧 slug，不被接口新 slug 覆盖（保护既有评分 / 比价）
+        common.riven_common_save_attrs((self.SAMPLE_ZH, self.SAMPLE_META))
+        self.assertEqual(common.riven_common_normalize_attr("多重射击"), "multishot")
+
+    def test_unit_seconds_with_dynamic_attr(self):
+        # 秒单位词条（连击持续时间）同样不带 %，靠接口词库归一
+        common.riven_common_save_attrs((self.SAMPLE_ZH, self.SAMPLE_META))
+        parsed = actions.riven_actions_parse_text("托里德\n+12秒 连击持续时间")
+        self.assertEqual(len(parsed["stats"]), 1)
+        self.assertEqual(parsed["stats"][0]["slug"], "combo_duration")
+        self.assertAlmostEqual(parsed["stats"][0]["value"], 12.0)
+        self.assertEqual(common.riven_common_normalize_attr("暴击伤害"), "critical_damage")
+
+    def test_new_element_grade_and_ref(self):
+        # 复合元素正面 T2、负面致命负；新词满值按 unit=percent 估 180
+        self.assertEqual(common.riven_common_attr_grade("viral", True), "T2")
+        self.assertEqual(common.riven_common_attr_grade("viral", False), "致命负")
+        common.riven_common_save_attrs((self.SAMPLE_ZH, self.SAMPLE_META))
+        self.assertEqual(common.riven_common_attr_ref_value("viral"), 180)
+        self.assertEqual(common.riven_common_attr_ref_value("projectile_speed"), 180)
+
+    def test_sync_uses_fresh_cache_without_fetch(self):
+        from unittest import mock
+        common.riven_common_save_attrs((self.SAMPLE_ZH, self.SAMPLE_META))
+        with mock.patch.object(common, "riven_common_fetch_attrs", side_effect=AssertionError("不该联网")):
+            zh, meta, note = common.riven_common_sync_attrs()
+        self.assertEqual(zh["病毒伤害"], "viral")
+        self.assertEqual(note, "")
+
+    def test_sync_falls_back_on_fetch_error(self):
+        from unittest import mock
+        with mock.patch.object(common, "riven_common_fetch_attrs", side_effect=RuntimeError("offline")):
+            zh, meta, note = common.riven_common_sync_attrs()
+        self.assertEqual(zh, {})
+        self.assertIn("词条表不可用", note)
+
+
+class TestOnnxOcrBridge(unittest.TestCase):
+    """紫卡 OCR 切到 onnx 后：识别行 dict → 文本 → parse 的衔接（mock 模型，离线可跑）。"""
+
+    def test_ocr_lines_join_and_parse(self):
+        # onnx_ocr_flow_run 返回按阅读顺序的行 dict，且数值与词条间常无空格（+111.3%暴击伤害）。
+        from pathlib import Path
+        from unittest import mock
+        from qbot.flows import riven_flow
+
+        fake_lines = [
+            {"text": "斯特朗 Crita-hexacan", "confidence": 0.9, "det_score": 0.9, "box": []},
+            {"text": "+111.3%暴击伤害", "confidence": 0.9, "det_score": 0.9, "box": []},
+            {"text": "+1.5m攻击范围", "confidence": 0.9, "det_score": 0.9, "box": []},
+            {"text": "", "confidence": 0.1, "det_score": 0.2, "box": []},   # 空行应被丢弃
+        ]
+        with mock.patch.object(riven_flow.Image, "open"), \
+             mock.patch.object(riven_flow.onnx_ocr_flow, "onnx_ocr_flow_run", return_value=fake_lines):
+            raw_text = riven_flow._ocr_image_to_text(Path("fake.jpg"))
+        self.assertEqual(len(raw_text.splitlines()), 3)   # 空行不拼进去
+        self.assertIn("暴击伤害", raw_text)
+        parsed = actions.riven_actions_parse_text(raw_text)
+        self.assertEqual(parsed["weapon_zh"], "斯特朗")
+        slugs = [stat["slug"] for stat in parsed["stats"]]
+        self.assertIn("critical_damage", slugs)   # 无空格百分比行解析成功
+        self.assertIn("range", slugs)             # 无空格米单位行解析成功
+
+    def test_flow_image_branch_uses_onnx_bridge(self):
+        # 图片分支必须走 _ocr_image_to_text（onnx OCR 胶水层）。
+        import inspect
+        from qbot.flows import riven_flow
+        source = inspect.getsource(riven_flow.riven_flow_analyze)
+        self.assertIn("_ocr_image_to_text(img_path)", source)
+        self.assertNotIn("ocr_card", source)
+
+
+class TestLuperGrading(unittest.TestCase):
+    """外部 luper 评级：映射 / 请求构造 / 渲染 / 降级，全部离线 mock。"""
+
+    def test_weapon_and_attr_mapping(self):
+        from qbot.common import luper_ref_common as lc
+        self.assertEqual(lc.luper_ref_common_weapon_id("托里德"),
+                         "/Lotus/Weapons/ClanTech/Bio/BioWeapon")
+        # 紫卡全名（带前后缀）能用中文子串对上。
+        self.assertEqual(lc.luper_ref_common_weapon_id("托里德Crita-caritis"),
+                         "/Lotus/Weapons/ClanTech/Bio/BioWeapon")
+        self.assertIsNone(lc.luper_ref_common_weapon_id("不存在的武器xyz"))
+        # 特殊映射 + 直连。
+        self.assertEqual(lc.luper_ref_common_attr_id("fire_rate"), "fire_rate_/_attack_speed")
+        self.assertEqual(lc.luper_ref_common_attr_id("base_damage"), "base_damage_/_melee_damage")
+        self.assertEqual(lc.luper_ref_common_attr_id("critical_chance"), "critical_chance")
+
+    def test_build_payload(self):
+        from qbot.actions import luper_actions as la
+        parsed = {"weapon": "托里德Crita-caritis", "weapon_zh": "托里德", "rank": 8, "stats": [
+            {"slug": "critical_chance", "value": 185.5},
+            {"slug": "viral", "value": 111.3},
+        ]}
+        payload = la.luper_actions_build_payload(parsed)
+        self.assertEqual(payload["weapon"], "/Lotus/Weapons/ClanTech/Bio/BioWeapon")
+        self.assertEqual(payload["rank"], 8)
+        self.assertEqual([a["id"] for a in payload["attributes"]],
+                         ["critical_chance", "viral"])
+
+    def test_build_payload_rejects_single_attr(self):
+        # luper API 要求至少 2 条词条，不足应返回 None 让上层降级。
+        from qbot.actions import luper_actions as la
+        parsed = {"weapon": "托里德", "weapon_zh": "托里德", "stats": [
+            {"slug": "critical_chance", "value": 185.5}]}
+        self.assertIsNone(la.luper_actions_build_payload(parsed))
+
+    def test_render_success(self):
+        from qbot.actions import luper_actions as la
+        result = {"score": 98, "verdict": "数值接近上限", "attributes": [
+            {"id": "critical_chance", "name": "暴击率", "value": 185.5,
+             "quality": 100, "range": [151.8, 185.6]},
+        ], "notes": ["双暴有协同"]}
+        out = la.luper_actions_render(result, {"score": 72, "rank": "A"})
+        self.assertEqual(out["score"], 98)
+        self.assertEqual(out["rank"], "S")
+        self.assertIn("品质 100", out["lines"][0])
+        self.assertEqual(out["verdict"], "数值接近上限")
+
+    def test_flow_degrades_on_api_failure(self):
+        # API 失败/映射不全时，_grade_with_luper 用内置评级且 degraded=True。
+        from unittest import mock
+        from qbot.flows import riven_flow
+        our = {"score": 66, "rank": "A", "lines": ["内置行"]}
+        parsed = {"weapon": "托里德", "weapon_zh": "托里德", "stats": [
+            {"slug": "critical_chance", "value": 185.5},
+            {"slug": "critical_damage", "value": 147.2}]}
+        with mock.patch.object(riven_flow.luper_ref_common,
+                               "luper_ref_common_evaluate", return_value=None):
+            grade, degraded = riven_flow._grade_with_luper(parsed, our, "torid")
+        self.assertTrue(degraded)
+        self.assertEqual(grade, our)
+
+    def test_flow_uses_luper_on_success(self):
+        from unittest import mock
+        from qbot.flows import riven_flow
+        our = {"score": 66, "rank": "A", "lines": ["内置行"]}
+        api = {"score": 95, "verdict": "很好", "attributes": [
+            {"id": "critical_chance", "name": "暴击率", "value": 185.5, "quality": 100}]}
+        parsed = {"weapon": "托里德", "weapon_zh": "托里德", "stats": [
+            {"slug": "critical_chance", "value": 185.5},
+            {"slug": "critical_damage", "value": 147.2}]}
+        with mock.patch.object(riven_flow.luper_ref_common,
+                               "luper_ref_common_evaluate", return_value=api):
+            grade, degraded = riven_flow._grade_with_luper(parsed, our, "torid")
+        self.assertFalse(degraded)
+        self.assertEqual(grade["score"], 95)
+
+
+class TestIntent(unittest.TestCase):
+    def test_explicit_command_without_image(self):
+        self.assertTrue(official_flow._is_riven_analyze_command("紫卡分析", False))
+        self.assertTrue(official_flow._is_riven_analyze_command("帮我分析这张紫卡", True))
+        self.assertFalse(official_flow._is_riven_analyze_command("紫卡 Tigris", False))
+        self.assertFalse(official_flow._is_riven_analyze_command("你好", True))
+
+
+if __name__ == "__main__":
+    unittest.main()

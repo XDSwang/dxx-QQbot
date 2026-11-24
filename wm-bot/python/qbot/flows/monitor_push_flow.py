@@ -1,0 +1,392 @@
+"""组合层：推送链——_push_loop 大组合调度 push_once/_resume_recheck/_wait_for_any 小组合。
+
+内容来源：2026-11-21 从 ws_monitor.py 机械搬迁，函数体逻辑未改。
+"""
+
+import threading
+import time
+
+import worldstate as ws
+
+from ..common import (monitor_state as st, monitor_config as config,
+                      monitor_text as text, monitor_log as mlog)
+from ..actions import (monitor_store_actions as store, monitor_query_actions as query,
+                       monitor_send_actions as send)
+
+
+def _resume_recheck(round_no):
+    """网关恢复后的即时判断：抓最新世界状态、按订阅推送一轮、更新去重记录。
+
+    与到期唤醒复用 push_once，但不做「条目数回到基线」复查——解冻场景只需
+    把当前数据按去重规则推一遍，内容没变 push_once 内部会自然跳过。
+    参数：round_no —— 当前推送轮次（仅日志）。返回：本轮推送数。副作用：可能发消息、落盘。
+    """
+    try:
+        state = ws.ensure_fresh()
+        if state is None:
+            mlog._life("恢复检查跳过", 轮次=round_no, 原因="世界状态为空")
+            return 0
+        sent = push_once()
+        mlog._life("恢复检查完成", 轮次=round_no, 推送数=sent)
+        return sent
+    except Exception as e:
+        mlog._life("恢复检查异常", 轮次=round_no,
+              原因=("%s: %s" % (type(e).__name__, str(e)[:120])))
+        return 0
+
+def _push_priority(ch, tid, key, state, prio, now):
+    """跑一轮主推检测，返回三态：1=成功发出 / 0=无新增或防抖跳过 / -1=发送失败。
+
+    -1 表示「有新条目但没发出去，内容已进暂存」，调用方本轮要跳过周期推送，
+    否则周期内容会覆盖暂存；而周期里又剔除了主推栏目，等于新警报在
+    「主动权限没开、只能随消息捎带」时凭空消失。
+
+    基线只在推送成功后才推进：发失败（40034105 / 频控 / 网络）时保留旧基线，
+    下轮仍判定为「新增」自动重试，不会把新警报悄悄吞掉。
+    """
+    with st._lock:
+        seen = dict(st._seen_priority.get(key) or {})
+    fresh = {}
+    for t in prio:
+        keys = text._event_keys(state, t, key)
+        if keys is None:
+            return 0                  # 数据不可靠，本轮不动基线
+        fresh[t] = keys
+    if any(t not in seen for t in prio):
+        # 首次只记基线：开监控时不无故往群里发一条「当前现状」，
+        # 之后出现新条目才推。
+        with st._lock:
+            st._seen_priority[key] = fresh
+        store._save_seen_priority()
+        return 0
+    added_by_type = {t: fresh[t] - seen.get(t, set()) for t in prio}
+    changed = [t for t in prio if added_by_type[t]]
+    if not changed:
+        # 没有新增：静默消化已结束的条目，不推「活动结束」刷屏
+        with st._lock:
+            st._seen_priority[key] = fresh
+        store._save_seen_priority()
+        return 0
+    with st._lock:
+        last_at = st._priority_sent_at.get(key, 0.0)
+    if now - last_at < config.priority_min_gap():
+        return 0                      # 防抖；基线仍是旧的，下轮还能补
+    if query.query_busy():
+        return 0                      # 用户查询优先：本轮不发，基线不动，下轮补
+    # 主推也【按栏目拆分】成一条条发：每条的内容首行就是栏目标题
+    # （「📢 警报（共 N）」「🎉 活动（共 N）」），send_active 才能匹配出
+    # 【警报监控信息如下】/【活动监控信息如下】。以前拼成一条带
+    # 「🚨 世界状态主推 · 新增 N 条」抬头的消息，抬头不是栏目名 →
+    # 标签永远掉进通用的【监控信息如下】，而且和「分开一条条发」的约定相悖。
+    total_added = sum(len(v) for v in added_by_type.values())
+    sent_types, failed_parts, sent_any = [], [], False
+    for t in changed:
+        try:
+            body = text._col_text(state, t, key)
+        except Exception:
+            body = ""
+        if not body:
+            continue
+        x = body + ("\n\n（新增 %d 条 · 即时推送，不等周期；发「停止监控」可关闭）"
+                    % total_added)
+        ok = False
+        if st._sender is not None and send._probe_allowed(key, now):
+            try:
+                ok = bool(send._send_one(ch, tid, x, query.at_users_for(ch, tid, t)))
+            except Exception:
+                ok = False          # 被频控 / 网络抖动都不致命，下个周期再试
+            send._note_probe(ok, key)
+        if ok:
+            sent_types.append(t)
+            sent_any = True
+            if config.push_interval():
+                time.sleep(config.push_interval())   # 排队发：相邻两条之间稍歇，防官方频控
+        else:
+            failed_parts.append((t, body))
+    with st._lock:
+        if not failed_parts:
+            # 全发成功：整份基线推进（顺带静默消化已结束的条目）
+            st._seen_priority[key] = fresh
+            if sent_any:
+                st._priority_sent_at[key] = now
+                st._pending.pop(key, None)
+            result = 1 if sent_any else 0
+        else:
+            # 部分/全部失败：只有发成功的栏目推进基线，失败栏目保留旧基线，
+            # 下轮仍判定为「新增」自动重试，不会把新警报悄悄吞掉。
+            prev_seen = dict(st._seen_priority.get(key) or {})
+            for t in sent_types:
+                prev_seen[t] = fresh[t]
+            st._seen_priority[key] = prev_seen
+            if sent_any:
+                st._priority_sent_at[key] = now
+            prev = st._pending.get(key) or {}
+            merged = list(prev.get("parts") or []) if prev.get("priority") else []
+            have = {t for t, _ in merged}
+            merged.extend((t, body) for t, body in failed_parts if t not in have)
+            st._pending[key] = {
+                "text": "\n\n".join(b for _, b in merged),
+                "at": now,
+                "fails": int(prev.get("fails") or 0) + 1,
+                "types": {t for t, _ in merged},
+                "parts": merged,
+                "priority": True,         # 标记：别被周期推送的成功/失败覆盖掉
+            }
+            result = -1
+    store._save_seen_priority()             # 基线变了就落盘，重启后不再把现状当「新增」重推
+    return result
+
+def _compute_wake_seconds():
+    """下次唤醒前 sleep 的秒数：取所有监控条目里最早的到期时间距现在。
+    算不出（无数据 / 异常）返回 None → 调用方退化回原 10 秒节拍。
+    """
+    try:
+        state = ws.ensure_fresh()
+        if not state:
+            return None
+        soonest = None
+        for key in query._monitored_sessions():
+            types = query.effective_types(key, st._monitors.get(key))
+            for t in types:
+                sk = st._STATE_EXPIRY_KEYS.get(t)
+                if not sk:
+                    continue
+                for e in text._expiries_from(state.get(sk)):
+                    if soonest is None or e < soonest:
+                        soonest = e
+        if soonest is None:
+            return None
+        return max(0.0, soonest - time.time())
+    except Exception as e:
+        mlog._flog("计算到期唤醒失败（退化原节拍）: %s" % e)
+        return None
+
+def _push_loop():
+    """到期驱动推送线程：sleep 到最早到期 → 推送 → 数量回到基线则每 30 秒复查。
+
+    唤醒节拍由「全局最早到期条目」决定，不再固定每 10 秒轮询，省 API 且推送
+    时机与数据变化对齐。WS 实时监听（收 @ 消息）不在此线程，保持原样。
+
+    复查循环（用户要求）：
+      - 以 30 秒间隔反复查询用户所需数据、更新缓存并发送；
+      - 各会话条目总数回到唤醒时基线（或用户中途取消后重标定的新基线）即结束；
+      - 用户中途取消/新增监控 → 旧基线失效，按当前实际监控集重标定后再比较；
+      - st.WS_SETTLE_MAX_RETRIES 上限兜底（防数量永远不回基线时死循环）。
+    """
+    mlog._life("线程进入", tid=threading.current_thread().name)
+    round_no = 0
+    while not st._stop.is_set():
+        round_no += 1
+        wake = _compute_wake_seconds()
+        if wake is None:
+            wake = ws.WS_PUSH_SECONDS          # 没数据可算时退化回原节拍
+        wake = min(wake, st.WS_EXPIRY_WAKE_CAP)   # 安全上限：避免极端长睡
+        mlog._life("进入休眠", 轮次=round_no, 休眠秒=round(wake, 1))
+        # st._wake 由「订阅变更」置位，用来打断到期长睡；醒来后重算「全局最早到期」，
+        # 不沿用旧的较长 sleep —— 保证最新最短到期项能立即接管唤醒节拍，而不是傻等
+        # 旧的长 sleep 跑完（用户反馈：新增更短到期监控时，应先结束旧的、跑最短的）。
+        # 关机由 st._stop 控制（while 条件已判断）；超时即自然醒来推送。
+        # 两个唤醒源：st._wake=订阅变更（重算重睡，不推）；st._resume=网关恢复（立即推一轮）。
+        # 单个 wait 同时挂两个 Event：Python 无内建 wait-any，用一个短轮询 wait 实现——
+        # 每次最多等 1 秒再检查另一个信号，兼顾响应及时与不做满 CPU 空转。
+        _wait_for_any(wake)
+        if st._stop.is_set():
+            break
+        if st._resume.is_set():
+            st._resume.clear()
+            mlog._life("网关恢复唤醒", 轮次=round_no, 处理="立即推送一轮")
+            _resume_recheck(round_no)          # 解冻即判断：抓最新数据、按订阅推送
+            continue
+        if st._wake.is_set():
+            st._wake.clear()
+            mlog._life("订阅变更打断", 轮次=round_no, 处理="重算全局最早到期")
+            continue                           # 订阅变了 → 重算全局最早到期再睡
+        mlog._life("到期唤醒", 轮次=round_no)
+        try:
+            sub_sig = query._subscription_signature()
+            state0 = ws.ensure_fresh()
+            if state0 is None:
+                mlog._life("跳过本轮", 轮次=round_no, 原因="世界状态为空")
+                continue
+            baseline = query._all_session_counts(state0)
+            mlog._life("推送开始", 轮次=round_no, 会话数=len(baseline))
+            push_once()                        # 唤醒即先推一轮（查询+更新缓存+发送）
+            # 反复以 30 秒间隔查询用户数据、更新缓存并发送；数量回到基线即结束
+            settle_no = 0
+            for _ in range(st.WS_SETTLE_MAX_RETRIES):
+                if st._stop.wait(st.WS_SETTLE_INTERVAL):
+                    mlog._life("线程退出", 轮次=round_no, 原因="复查期间收到停止信号")
+                    return
+                settle_no += 1
+                state1 = ws.ensure_fresh()
+                if state1 is None:
+                    break
+                # 用户中途取消/新增监控 → 旧基线失效，按当前实际监控集重标定后再比
+                if query._subscription_signature() != sub_sig:
+                    sub_sig = query._subscription_signature()
+                    baseline = query._all_session_counts(state1)
+                    mlog._life("订阅变更重标定", 轮次=round_no, 复查=settle_no,
+                         新基线会话数=len(baseline))
+                    push_once()
+                    continue
+                push_once()
+                if query._all_session_counts(state1) == baseline:
+                    mlog._life("复查结束", 轮次=round_no, 复查次数=settle_no,
+                         原因="条目数回到基线")
+                    break
+            else:
+                mlog._life("复查结束", 轮次=round_no, 复查次数=settle_no,
+                     原因="达到复查上限")
+            mlog._life("推送结束", 轮次=round_no)
+        except Exception as e:
+            mlog._life("异常", 轮次=round_no,
+                 原因=("%s: %s" % (type(e).__name__, str(e)[:120])))
+            # 单轮异常不终止推送线程
+    mlog._life("线程退出", 轮次=round_no, 原因="停止信号或循环结束")
+
+def _ensure_push_thread():
+    with st._lock:
+        if st._push_thread and st._push_thread.is_alive():
+            return
+        st._stop.clear()
+        t = threading.Thread(target=_push_loop, daemon=True, name="ws-push")
+        st._push_thread = t
+        t.start()
+        mlog._life("线程启动", tid=t.name)
+
+def _wait_for_any(seconds):
+    """等待「到期 / 订阅变更 / 网关恢复」三者任一发生，或 st._stop 置位。
+
+    分段等待 seconds，每段不超过 st._RESUME_POLL：到期自然醒由返回值控制；
+    期间 st._wake / st._resume 任一置位都提前返回，由调用方分辨原因。
+    参数：seconds —— 本次计划休眠秒数。返回：无。副作用：阻塞当前推送线程。
+    """
+    end = time.monotonic() + max(0.0, seconds)
+    while not st._stop.is_set():
+        if st._resume.is_set() or st._wake.is_set():
+            return
+        remain = end - time.monotonic()
+        if remain <= 0:
+            return
+        (st._resume if not st._resume.is_set() else st._wake).wait(min(remain, st._RESUME_POLL))
+
+def push_once():
+    """跑一轮推送（抽出来便于离线测试）：主动成功即清暂存，失败则攒下来。
+
+    WS_PUSH_SECONDS 只是「检查节拍」，不等于每轮都发消息。两路推送分开：
+      ① 主推（警报 / 活动等）：出现【新条目】立刻单独发一条，只受
+         WS_PRIORITY_MIN_GAP 防抖，不受下面 300 秒周期限制；
+      ② 周期（其余栏目）：签名剔除倒计时，倒计时跳动不再算「内容变了」；
+         内容真变了且距上次推送超过 WS_ACTIVE_MIN_GAP 才发。
+    同一轮主推成功就不再发周期那条，避免连着两条刷屏；主推没发出去时本轮也
+    跳过周期，防止周期内容覆盖掉主推暂存（那样新警报会被捎带通道漏掉）。
+    主动通道不通时仍每轮刷新暂存（保鲜 + 失败计数），保证被动捎带拿到最新内容。
+
+    每轮都按【会话】重算栏目：query.effective_types 应用「活动=开启 / 警报=关闭」
+    这类开关，query.effective_priority 应用该会话对主推栏目的覆盖，互不影响其它群。
+    """
+    with st._lock:
+        # 有「显式开启」开关但监控注册表还没建起来的会话也要能推
+        keys = sorted(set(st._monitors) |
+                      {k for k, sw in st._switches.items() if any(sw.values())})
+        items = [(k, query.effective_types(k, st._monitors.get(k) or ())) for k in keys]
+    if not items:
+        return 0
+    # 推送前确保数据新鲜；监控期间也持续「触碰」活动，保住后台刷新线程
+    state = ws.ensure_fresh()
+    if state is None:
+        return 0
+    sent = 0
+    skip_full = config.priority_skip_in_full()
+    for (ch, tid), types in items:
+        ws.activity_touch()
+        key = (ch, tid)
+        now = time.time()
+        types = set(types)
+        # 每个会话单独算主推：聊天指令设的开关覆盖全局默认
+        prio = query.effective_priority(key, types)
+
+        # ① 事件主推：新警报 / 新活动立刻推
+        prio_res = _push_priority(ch, tid, key, state, prio, now) if prio else 0
+        if prio_res == 1:
+            sent += 1
+            continue                  # 本轮已经发过一条，周期那条等下一轮
+        if prio_res == -1:
+            continue                  # 主推没发出去，别让周期覆盖它的暂存
+
+        # ② 周期推送：主推栏目默认从这里剔除，避免同一条警报推两遍。
+        #    按栏目【拆分】成多条独立消息发送：每条 = 「【X监控信息如下】」文字标签
+        #    （send_active 内由内容关键字自动匹配，如赏金/裂缝/商人…）+ 该栏目卡片图
+        #    （图在下）。这样监控「全部」也不会把十几个栏目塞进一张超长图——超长图
+        #    既容易加载失败、又会被 render_card 的页数上限截断（「超出了就没有了」）。
+        #    每个栏目各自一张小图，清晰可靠。
+        #    发送是【串行排队】的：本循环在本推送线程里一条条发，且两条之间停
+        #    WS_PUSH_INTERVAL 秒，绝不会「一起发」刷屏；回复消息也是一问一答天然串行，
+        #    所以全机器人所有外发消息都是一条条排队，不杂乱。
+        #    各栏目按【内容签名】独立去重：只有变化的栏目才重发，避免每条都刷屏。
+        full = set(types)
+        if prio and skip_full:
+            full -= set(prio)
+        parts = text._parts_of(state, full, key)
+        if not parts:
+            continue
+        split_max = config.push_split_max()
+        interval = config.push_interval()
+        sent_any = False
+        for t, x in parts[:split_max]:
+            if query.query_busy():
+                break                       # 用户查询优先：剩下的下轮再发
+            sig_t = text.stable_sig(x)
+            with st._lock:
+                rec = (st._last_sent.get(key) or {}).get(t)
+            if rec and rec[0] == sig_t:
+                continue                    # 该栏目内容没变，跳过
+            if rec and now - rec[1] < config.active_min_gap():
+                continue                    # 该栏目刚推过，太频繁，跳过
+            ok = False
+            if st._sender is not None and send._probe_allowed(key, now):
+                try:
+                    ok = bool(send._send_one(ch, tid, x, query.at_users_for(ch, tid, t)))
+                except Exception:
+                    ok = False              # 被频控 / 网络抖动都不致命，下个周期再试
+                send._note_probe(ok, key)        # 只有真去试了才更新探测时刻
+            with st._lock:
+                ls = st._last_sent.setdefault(key, {})
+                if ok:
+                    ls[t] = (sig_t, now)
+                    if not (st._pending.get(key) or {}).get("priority"):
+                        st._pending.pop(key, None)  # 主动通道通了，不用再捎带
+                    sent_any = True
+                else:
+                    prev = st._pending.get(key) or {}
+                    if prev.get("priority"):
+                        # 主推暂存优先：只刷新时间与失败计数，不覆盖内容
+                        prev["at"] = now
+                        prev["fails"] = int(prev.get("fails") or 0) + 1
+                        st._pending[key] = prev
+                    else:
+                        # 多个栏目同时发不出去时要【累加】暂存：以前这里整份覆盖，
+                        # 只留下最后失败的那个栏目，前面失败的栏目就悄悄丢了
+                        # （用户最后随回复只拿到「仲裁」，看不到同一轮的「裂缝」）。
+                        merged = list(prev.get("parts") or [])
+                        have = {pt for pt, _ in merged}
+                        if t not in have:
+                            merged.append((t, x))
+                        else:
+                            merged = [(pt, x if pt == t else px)
+                                      for pt, px in merged]
+                        st._pending[key] = {
+                            "text": "\n\n".join(px for _, px in merged),
+                            "at": now,
+                            "fails": int(prev.get("fails") or 0) + 1,
+                            "types": {pt for pt, _ in merged},
+                            "parts": merged,
+                        }
+            if interval and ok:
+                time.sleep(interval)        # 相邻两条之间稍歇，防官方频控
+        if sent_any:
+            sent += 1
+    if sent:
+        store._save_last_sent()               # 本轮有改动 → 去重记录落盘，重启后不再重发
+    return sent
+

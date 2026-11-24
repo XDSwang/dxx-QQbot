@@ -1,0 +1,5 @@
+# 各设备（Windows / Android）检出的文本文件统一 LF，避免 Windows autocrlf 转成 CRLF 导致字节不一致
+* text=auto eol=lf
+# 二进制资源按原始字节保存，不做任何行尾转换
+*.apk binary
+*.onnx binary

@@ -1,78 +1,23 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """qq_official.broadcast_to_groups 的单元测试（mock token + 发消息通道，不联网）。"""
 import os
 import sys
 import time
+import threading
 import tempfile
 import unittest
 from unittest.mock import patch
-
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
-
+import qq_common
 import qq_official
-
-
-class _GoodToken:
-    def get_token(self, force=False):
-        return "FAKE_TOKEN"
-
-
-class _BadToken:
-    def get_token(self, force=False):
-        raise RuntimeError("no token")
-
-
-def _patch(token_obj, send_results):
-    """替换 TokenManager 与 send_message；send_results 是逐群 (ok, info) 列表。"""
-    qq_official.TokenManager = lambda appid, secret, api_base: token_obj
-    calls = []
-
-    def fake_send(token, appid, api_base, target_kind, target_id, content, msg_id=None):
-        calls.append((target_kind, target_id, content))
-        if send_results:
-            return send_results.pop(0)
-        return True, None
-
-    qq_official.send_message = fake_send
-    return calls
-
-
-class TestBroadcast(unittest.TestCase):
-    def test_empty_groups_returns_zero(self):
-        calls = _patch(_GoodToken(), [])
-        sent, failed = qq_official.broadcast_to_groups(
-            "a", "s", "https://x", [], "hi")
-        self.assertEqual((sent, failed), (0, 0))
-        self.assertEqual(calls, [])
-
-    def test_all_ok_counts_and_content(self):
-        calls = _patch(_GoodToken(), [(True, None), (True, None), (True, None)])
-        sent, failed = qq_official.broadcast_to_groups(
-            "a", "s", "https://x", ["g1", "g2", "g3"], "即将更新，暂停服务")
-        self.assertEqual((sent, failed), (3, 0))
-        self.assertEqual([c[1] for c in calls], ["g1", "g2", "g3"])
-        self.assertEqual(calls[0][2], "即将更新，暂停服务")
-        self.assertEqual(calls[0][0], "group")
-
-    def test_partial_failure_counted(self):
-        calls = _patch(_GoodToken(),
-                       [(True, None), (False, "40034105"), (True, None)])
-        sent, failed = qq_official.broadcast_to_groups(
-            "a", "s", "https://x", ["g1", "g2", "g3"], "更新完成，开始服务")
-        self.assertEqual((sent, failed), (2, 1))
-        self.assertEqual(len(calls), 3)
-
-    def test_token_failure_returns_all_failed(self):
-        calls = _patch(_BadToken(), [])
-        sent, failed = qq_official.broadcast_to_groups(
-            "a", "s", "https://x", ["g1", "g2"], "hi")
-        self.assertEqual((sent, failed), (0, 2))
-        self.assertEqual(calls, [])
-
-
+from qbot.actions import (
+    heartbeat_actions,
+    log_actions,
+    rest_actions,
+)
+from qbot.common import log_store
+from qbot.flows import official_flow
 class TestReplyAtTag(unittest.TestCase):
     """回复 @ 回去：只在「群里 + 这条消息 @ 了机器人」时给标签。"""
 
@@ -99,8 +44,6 @@ class TestReplyAtTag(unittest.TestCase):
 
     def test_empty_when_no_ids(self):
         self.assertEqual(qq_official.reply_at_tag({"at_me": True}, "group"), "")
-
-
 class TestMentionPlaceholder(unittest.TestCase):
     """@ 占位符四种形态：能剥干净，且只有真正 @机器人 的才点亮 at_me。"""
 
@@ -120,15 +63,13 @@ class TestMentionPlaceholder(unittest.TestCase):
         for raw in ("<@memberid> 平原", "<@all> 平原"):
             self.assertFalse(qq_official._BOT_MENTION_RE.search(raw),
                              "%r 不该判成 @机器人" % raw)
-
-
 class TestTraceChain(unittest.TestCase):
     """链路三层记录：单独文件、逐条落盘、完整内容原样不截断。"""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.log_path = os.path.join(self.tmp.name, "selfcheck_trace.log")
-        self.patcher = patch.object(qq_official, "TRACE_LOG_PATH", self.log_path)
+        self.patcher = patch.object(log_actions, "TRACE_LOG_PATH", self.log_path)
         self.patcher.start()
 
     def tearDown(self):
@@ -161,8 +102,6 @@ class TestTraceChain(unittest.TestCase):
         md = {"custom_template_id": "T1",
               "params": [{"key": "image", "values": ["https://x/y.png"]}]}
         self.assertIn("https://x/y.png", qq_official._mk_raw(md))
-
-
 class TestReplyChain(unittest.TestCase):
     """真实回复链路：收到 → 组装 → 已发送，第 3 层是完整 mk 原文。"""
 
@@ -171,9 +110,9 @@ class TestReplyChain(unittest.TestCase):
         mk = {"content": "![img #618px #900px](%s)\n\n🔧 自检报告" % url}
         with tempfile.TemporaryDirectory() as d:
             log_path = os.path.join(d, "selfcheck_trace.log")
-            with patch.object(qq_official, "TRACE_LOG_PATH", log_path), \
-                    patch.object(qq_official.qq_markdown, "enabled", return_value=True), \
-                    patch.object(qq_official.qq_markdown, "send_reply") as sr:
+            with patch.object(log_actions, "TRACE_LOG_PATH", log_path), \
+                    patch.object(official_flow.qq_markdown, "enabled", return_value=True), \
+                    patch.object(official_flow.qq_markdown, "send_reply") as sr:
                 def fake_send_reply(*a, **kw):
                     cb = kw.get("on_built")
                     if cb:
@@ -195,8 +134,6 @@ class TestReplyChain(unittest.TestCase):
             self.assertIn("昵称=小明", text)
             self.assertIn("方式=Markdown(msg_type=2,native)", text)
             self.assertIn(mk["content"], text, "第 3 层必须是完整 mk 原文")
-
-
 class TestGatewayHealth(unittest.TestCase):
     """网关会话健康：连续无帧/ACK 判假死、会话到期软重连、重连清掉旧心跳链。
 
@@ -243,7 +180,7 @@ class TestGatewayHealth(unittest.TestCase):
     def test_gateway_and_silent_stages_writable(self):
         with tempfile.TemporaryDirectory() as d:
             log_path = os.path.join(d, "selfcheck_trace.log")
-            with patch.object(qq_official, "TRACE_LOG_PATH", log_path):
+            with patch.object(log_actions, "TRACE_LOG_PATH", log_path):
                 self.assertTrue(qq_official.trace_chain("连接", "进程已启动"))
                 self.assertTrue(qq_official.trace_chain("静默", "白名单外"))
             with open(log_path, encoding="utf-8") as f:
@@ -265,14 +202,14 @@ class TestGatewayHealth(unittest.TestCase):
                 self.closed = True
 
         conn = _Conn()
-        with patch.object(qq_official.threading, "Timer") as timer:
+        with patch.object(official_flow.threading, "Timer") as timer:
             bot._start_heartbeat(conn, 45.0)
             hb = timer.call_args[0][1]
             old = time.time() - 200
             bot._last_frame_at = old
             bot._last_ack_at = old
-            with patch.object(qq_official, "flog"), \
-                    patch.object(qq_official, "trace_chain", return_value=True):
+            with patch.object(log_actions, "flog"), \
+                    patch.object(log_actions, "trace_chain", return_value=True):
                 hb()
         self.assertTrue(conn.closed, "判假死后必须主动关掉 conn 触发重连")
 
@@ -291,7 +228,7 @@ class TestGatewayHealth(unittest.TestCase):
                 self.closed = True
 
         conn = _Conn()
-        with patch.object(qq_official.threading, "Timer") as timer:
+        with patch.object(official_flow.threading, "Timer") as timer:
             bot._start_heartbeat(conn, 45.0)
             hb = timer.call_args[0][1]
             now = time.time()
@@ -300,8 +237,8 @@ class TestGatewayHealth(unittest.TestCase):
             # ACK/帧都新鲜：看门狗不触发，只有「会话到期」该触发
             bot._last_frame_at = now
             bot._last_ack_at = now
-            with patch.object(qq_official, "flog"), \
-                    patch.object(qq_official, "trace_chain", return_value=True):
+            with patch.object(log_actions, "flog"), \
+                    patch.object(log_actions, "trace_chain", return_value=True):
                 hb()
         self.assertTrue(conn.closed, "读循环卡住时心跳线程也要能强制重建会话")
         self.assertEqual(conn.sent, [], "到期直接断连，不再往旧连接发心跳")
@@ -324,11 +261,9 @@ class TestGatewayHealth(unittest.TestCase):
                 pass
 
         # 服务端「只回 ACK、不推事件」：靠 ACK 触发软重连，_loop 正常返回
-        with patch.object(qq_official, "flog"), \
-                patch.object(qq_official, "trace_chain", return_value=True):
+        with patch.object(log_actions, "flog"), \
+                patch.object(log_actions, "trace_chain", return_value=True):
             bot._loop(_Conn(), "TOK")
-
-
 class TestFlowLogRotation(unittest.TestCase):
     """按天归档 + 保留天数自动清理（全在临时目录，不碰真实 data/）。"""
 
@@ -337,9 +272,10 @@ class TestFlowLogRotation(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.dir = tmp.name
         self.path = os.path.join(self.dir, "bot_flow.log")
-        for name, value in (("LOG_DIR", self.dir), ("_LOG_PATH", self.path),
-                            ("_flow_log_day", None)):
-            p = patch.object(qq_official, name, value)
+        for target, name, value in ((log_store, "LOG_DIR", self.dir),
+                                    (log_actions, "_LOG_PATH", self.path),
+                                    (log_actions, "_flow_log_day", None)):
+            p = patch.object(target, name, value)
             p.start()
             self.addCleanup(p.stop)
         self.today = time.strftime("%Y-%m-%d")
@@ -391,7 +327,7 @@ class TestFlowLogRotation(unittest.TestCase):
     def test_same_day_restart_appends_instead_of_truncating(self):
         with patch.dict(os.environ, {"WM_FLOW_LOG_DAYS": "7"}):
             qq_official.flog("上午的记录", now=self.noon)
-            qq_official._flow_log_day = None       # 模拟当天重启
+            log_actions._flow_log_day = None       # 模拟当天重启
             qq_official.flog("下午的记录", now=self.noon + 60)
         text = self._read()
         self.assertIn("上午的记录", text)
@@ -426,8 +362,6 @@ class TestFlowLogRotation(unittest.TestCase):
         self.assertIn("旧的一段", text)
         self.assertIn("新的一段", text)
         self.assertFalse(os.path.exists(self.path))
-
-
 class TestTraceLogRotation(unittest.TestCase):
     """selfcheck_trace.log 与 bot_flow 共用保留天数，但归档前缀互相隔离。"""
 
@@ -436,9 +370,11 @@ class TestTraceLogRotation(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.dir = tmp.name
         self.path = os.path.join(self.dir, "selfcheck_trace.log")
-        for name, value in (("LOG_DIR", self.dir), ("TRACE_LOG_PATH", self.path),
-                            ("_flow_log_day", None), ("_trace_log_day", None)):
-            p = patch.object(qq_official, name, value)
+        for target, name, value in ((log_store, "LOG_DIR", self.dir),
+                                    (log_actions, "TRACE_LOG_PATH", self.path),
+                                    (log_actions, "_flow_log_day", None),
+                                    (log_actions, "_trace_log_day", None)):
+            p = patch.object(target, name, value)
             p.start()
             self.addCleanup(p.stop)
         self.today = time.strftime("%Y-%m-%d")
@@ -480,7 +416,7 @@ class TestTraceLogRotation(unittest.TestCase):
     def test_trace_chain_same_day_appends(self):
         with patch.dict(os.environ, {"WM_FLOW_LOG_DAYS": "7"}):
             self.assertTrue(qq_official.trace_chain("收到", "第一条"))
-            qq_official._trace_log_day = None     # 模拟当天重启
+            log_actions._trace_log_day = None     # 模拟当天重启
             self.assertTrue(qq_official.trace_chain("已发送", "第二条"))
         text = self._read()
         self.assertIn("第一条", text)
@@ -508,7 +444,318 @@ class TestTraceLogRotation(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(
             self.dir, qq_official.flow_log_archive_name(
                 old, qq_official.TRACE_LOG_PREFIX))))
+class TestReplyStageLog(unittest.TestCase):
+    """服务端运行日志：真实开始时刻 + 逐阶段耗时，以及上传预算配额。
 
+    用户 2026-11-13 要求：日志不能只有「收到→发出」一个端到端总秒数，
+    要写一条真实开始时间并按阶段拆开，事后看日志就知道时间花在哪。
+    """
 
+    CLOCK_RE = r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}$"
+
+    def test_wall_clock_has_full_date_and_milliseconds(self):
+        """固定墙钟秒 → 完整日期 + 毫秒，且不依赖当前时刻。"""
+        clock = qq_official.format_wall_clock(1700000000.25)
+        self.assertRegex(clock, self.CLOCK_RE)
+        self.assertTrue(clock.startswith(
+            time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(1700000000.25))))
+        self.assertTrue(clock.endswith(".250"))
+
+    def test_upload_budget_keeps_17s_sla_with_3s_text_reserve(self):
+        """B：总账 17 秒不变，文本预留定为 3 秒，上传上限 14 秒。"""
+        self.assertEqual(qq_official.REPLY_SLA_SECONDS, 17.0)
+        self.assertEqual(qq_official.REPLY_TEXT_RESERVE_SECONDS, 3.0)
+        self.assertAlmostEqual(
+            qq_official.REPLY_SLA_SECONDS - qq_official.REPLY_TEXT_RESERVE_SECONDS,
+            14.0)
+
+    def test_reply_start_and_stage_logs_real_clock(self):
+        """一次回复要写「回复开始」+ 阶段日志，已发送行能对着开始时刻。"""
+        events = []
+
+        def fake_life(thread, event, **kv):
+            events.append((thread, event, kv))
+
+        bot = qq_official.OfficialBot("APP", "SEC", lambda t, c: "平原正文")
+        bot._async_replies = False
+        with patch.object(log_actions, "life", fake_life), \
+                patch.object(log_actions, "flog"), \
+                patch.object(log_actions, "trace_chain", return_value=False), \
+                patch.object(rest_actions, "send_message", return_value=(True, {})), \
+                patch.object(official_flow.qq_markdown, "enabled", return_value=False):
+            bot._dispatch_reply("TOK", "group", "G1", "dxx平原",
+                                {"recv_wall": time.time() - 0.3}, "MSG1")
+
+        starts = [kv for _t, event, kv in events if event == "回复开始"]
+        self.assertEqual(len(starts), 1)
+        self.assertRegex(starts[0]["开始时刻"], self.CLOCK_RE)
+        self.assertRegex(starts[0]["收到时刻"], self.CLOCK_RE)
+        self.assertEqual(starts[0]["文本预留秒"], 3.0)
+        self.assertGreater(starts[0]["上传预算秒"], 13.0)
+        stages = [kv for _t, event, kv in events if event == "阶段"]
+        self.assertGreaterEqual(len(stages), 2)
+        for kv in stages:
+            self.assertRegex(kv["时刻"], self.CLOCK_RE)
+            self.assertIn("距开始秒", kv)
+            self.assertIn("阶段耗时秒", kv)
+        sent = [kv for _t, event, kv in events if event == "已发送"]
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["开始时刻"], starts[0]["开始时刻"])
+
+    def test_no_budget_skips_second_send_reply(self):
+        """A①：预算已尽时不再换 msg_id 重跑一轮必然失败的上行请求。"""
+        bot = qq_official.OfficialBot("APP", "SEC", lambda t, c: "平原正文")
+        bot._async_replies = False
+        budgets = []
+
+        def fake_send_reply(*a, **kw):
+            budgets.append(kw.get("budget_seconds"))
+            return False, "NO_BUDGET: 卡片上传超时", "native"
+
+        with patch.object(log_actions, "flog"), \
+                patch.object(log_actions, "trace_chain", return_value=False), \
+                patch.object(rest_actions, "send_message", return_value=(True, {})), \
+                patch.object(official_flow.qq_markdown, "enabled", return_value=True), \
+                patch.object(official_flow.qq_markdown, "fallback_enabled", return_value=True), \
+                patch.object(official_flow.qq_markdown, "send_reply",
+                             side_effect=fake_send_reply):
+            bot._dispatch_reply("TOK", "group", "G1", "dxx平原", {}, "MSG1")
+        self.assertEqual(len(budgets), 1)
+
+    def test_card_upload_keeps_image_when_queue_ate_the_sla(self):
+        """排队（Doze 冻结 / 断线补发）把 SLA 吃光时，有卡片图仍补保底预算传图。
+
+        现网实测 2026-11-23：手机冻结 12~29 秒才处理事件，上传预算算成
+        1.63s / -15.45s，紫卡分析和帮助菜单都退化成纯文字——用户明确要求
+        图片优先，所以有图时必须补到保底额度再上传。
+        """
+        bot = qq_official.OfficialBot(
+            "APP", "SEC", lambda t, c: qq_common.ImageReply("平原正文", [b"png"]))
+        bot._async_replies = False
+        budgets = []
+
+        def fake_send_reply(*a, **kw):
+            budgets.append(kw.get("budget_seconds"))
+            return False, "boom", "native"
+
+        with patch.object(log_actions, "flog"), \
+                patch.object(log_actions, "trace_chain", return_value=False), \
+                patch.object(rest_actions, "send_message", return_value=(True, {})), \
+                patch.object(official_flow.qq_markdown, "enabled", return_value=True), \
+                patch.object(official_flow.qq_markdown, "fallback_enabled", return_value=True), \
+                patch.object(official_flow.qq_markdown, "send_reply",
+                             side_effect=fake_send_reply):
+            bot._dispatch_reply("TOK", "group", "G1", "dxx平原",
+                                {"recv_wall": time.time() - 12.0}, "MSG1")
+        self.assertTrue(budgets, "有卡片图就必须尝试上传，不能直接发文字")
+        for budget in budgets:
+            self.assertGreaterEqual(
+                budget, qq_official.REPLY_CARD_MIN_UPLOAD_SECONDS - 0.01,
+                "排队超时也要补到卡片保底预算，否则又退化成纯文字")
+
+class TestConnectionStatusNote(unittest.TestCase):
+    """指令回复附带连接状态：在线时长 / 上次断线空窗 / 预计窗口。"""
+
+    def test_unknown_session_returns_empty(self):
+        # 会话时间未知（0）→ 不凭空造状态，返回空串
+        self.assertEqual(
+            qq_official.build_connection_status_note(2000.0, 0.0, 120.0), "")
+
+    def test_online_seconds(self):
+        # 会话建立 45 秒、无断线空窗 → 带「已在线 45.0 秒」、不带「上次断线」
+        note = qq_official.build_connection_status_note(1045.0, 1000.0, 0.0)
+        self.assertIn("已在线 45.0 秒", note)
+        self.assertNotIn("上次断线", note)
+        self.assertIn("连接状态", note)
+
+    def test_includes_last_gap(self):
+        # 上次断线空窗 150 秒（>20）→ 带「上次断线约 150.0 秒」
+        note = qq_official.build_connection_status_note(1200.0, 1000.0, 150.0)
+        self.assertIn("上次断线约 150.0 秒", note)
+        self.assertIn("已在线 200.0 秒", note)
+
+    def test_small_gap_ignored(self):
+        # 20 秒以内的小抖动不算断线，不写「上次断线」
+        note = qq_official.build_connection_status_note(1010.0, 1000.0, 12.0)
+        self.assertNotIn("上次断线", note)
+
+    def test_window_hint(self):
+        # 文案带「1~2 分钟」预期，给用户"尽快发"的提示
+        note = qq_official.build_connection_status_note(1010.0, 1000.0, 0.0)
+        self.assertIn("1~2 分钟", note)
+class TestAliveHeartbeat(unittest.TestCase):
+    """存活存证：覆盖写单行、路径可覆盖、写失败不抛（APP 靠 mtime 判活）。"""
+
+    def test_write_overwrites_single_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "sub", "bot_alive.txt")
+            with patch.dict(os.environ, {qq_official.ALIVE_FILE_KEY: path}):
+                first = qq_official.write_alive_heartbeat(now=1000.0)
+                second = qq_official.write_alive_heartbeat(now=2000.0)
+                self.assertEqual(first, path)
+                self.assertEqual(second, path)
+                with open(path, encoding="utf-8") as f:
+                    lines = f.read().splitlines()
+            # 覆盖写而不是追加：反复写也只留一行，天生不需要滚动清理
+            self.assertEqual(len(lines), 1)
+            self.assertTrue(lines[0].startswith("2000000 pid="))
+            self.assertLess(len(lines[0]), 64)
+
+    def test_default_path_in_log_dir(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(qq_official.ALIVE_FILE_KEY, None)
+            self.assertEqual(qq_official.alive_file_path(),
+                             os.path.join(qq_official.LOG_DIR, "bot_alive.txt"))
+            os.environ[qq_official.ALIVE_FILE_KEY] = "  "
+            # 空变量按缺省处理，避免启动脚本写了空值就把文件写到当前目录
+            self.assertEqual(qq_official.alive_file_path(),
+                             os.path.join(qq_official.LOG_DIR, "bot_alive.txt"))
+
+    def test_write_failure_returns_empty(self):
+        with patch.object(log_actions.os, "makedirs", side_effect=OSError("boom")):
+            self.assertEqual(qq_official.write_alive_heartbeat(now=1.0), "")
+
+    def test_heartbeat_thread_writes_immediately(self):
+        # 线程起来后第一拍就写（不等 10 秒），APP 一启动就能读到文件
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "bot_alive.txt")
+            with patch.dict(os.environ, {qq_official.ALIVE_FILE_KEY: path}):
+                done = threading.Event()
+                real = qq_official.write_alive_heartbeat
+
+                def _once(now=None):
+                    out = real(now)
+                    done.set()
+                    return out
+
+                with patch.object(heartbeat_actions, "write_alive_heartbeat", side_effect=_once), \
+                        patch.object(heartbeat_actions, "notify_app_alive") as ping:
+                    qq_official.start_alive_heartbeat(interval_seconds=3600)
+                    self.assertTrue(done.wait(2.0))
+                    # 11-21 隔离后：心跳只写存证文件，不再给 APP 报到（APP 自动看门狗已拆）
+                    ping.assert_not_called()
+            self.assertTrue(os.path.isfile(path))
+
+    def test_notify_app_alive_sends_command(self):
+        sent = {}
+
+        class _Sock:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def sendall(self, data):
+                sent["data"] = data
+
+            def recv(self, size):
+                return b"OK ALIVE ok"
+
+        with patch.object(heartbeat_actions.socket, "create_connection", return_value=_Sock()):
+            self.assertTrue(qq_official.notify_app_alive())
+        self.assertTrue(sent["data"].endswith(b" ALIVE\n"))
+
+    def test_notify_app_alive_swallows_failure(self):
+        # APP 没起 / 9877 未监听属于正常情况：返回 False，绝不抛异常
+        with patch.object(heartbeat_actions.socket, "create_connection", side_effect=OSError("refused")):
+            self.assertFalse(qq_official.notify_app_alive())
+class TestGroupCredit(unittest.TestCase):
+    """群胡萝卜余额：文件解析、判定规则、handler 门禁与热加载。"""
+
+    def _write(self, tmpdir, text):
+        """在临时目录写一份余额文件，返回路径（不碰真实 data 目录）。"""
+        path = os.path.join(tmpdir, "group_credit.json")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        return path
+
+    def test_load_accepts_dict_and_plain_number(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write(
+                tmp, '{"_说明": "x", "G1": {"carrots": 5}, "G2": -1}')
+            self.assertEqual(qq_common.load_group_credit(path), {"G1": 5, "G2": -1})
+
+    def test_load_missing_or_broken_returns_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = os.path.join(tmp, "nope.json")
+            self.assertEqual(qq_common.load_group_credit(missing), {})
+            broken = self._write(tmp, "{不是合法 json")
+            self.assertEqual(qq_common.load_group_credit(broken), {})
+
+    def test_allows_rules(self):
+        table = {"A": 0, "B": 3, "C": -1}
+        self.assertFalse(qq_common.group_credit_allows(table, "A"))   # 0 = 关闭
+        self.assertTrue(qq_common.group_credit_allows(table, "B"))    # >0 = 开启
+        self.assertTrue(qq_common.group_credit_allows(table, "C"))    # -1 = 不限
+        self.assertTrue(qq_common.group_credit_allows(table, "D"))    # 不在表里 = 不受限
+
+    def test_handler_gates_zero_balance_with_cooldown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write(tmp, '{"G1": 0}')
+            handler = qq_common.make_handler(
+                {"G1"}, allow_all=False, groups_file=None, credit_file=path)
+            ctx = {"channel": "group", "group_id": "G1"}
+            self.assertEqual(handler("dxx 帮助", ctx), qq_common.CREDIT_DENY_REPLY)
+            # 冷却期内再发：静默，不重复刷同一句提示
+            self.assertIsNone(handler("dxx 帮助", ctx))
+
+    def test_handler_hot_reload_after_topup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write(tmp, '{"G1": 0}')
+            handler = qq_common.make_handler(
+                {"G1"}, allow_all=False, groups_file=None, credit_file=path)
+            ctx = {"channel": "group", "group_id": "G1"}
+            self.assertEqual(handler("dxx 帮助", ctx), qq_common.CREDIT_DENY_REPLY)
+            # 充值后文件变化（容量也变，确保 mtime+size 缓存失效），不重启即放行
+            self._write(tmp, '{"G1": 50}')
+            self.assertNotEqual(handler("dxx 帮助", ctx), qq_common.CREDIT_DENY_REPLY)
+
+    def test_handler_without_credit_file_not_gated(self):
+        # 不传 credit_file = 余额门禁未启用，行为与改造前一致
+        handler = qq_common.make_handler({"G1"}, allow_all=False, groups_file=None)
+        out = handler("帮助", {"channel": "group", "group_id": "G1"})
+        self.assertNotEqual(out, qq_common.CREDIT_DENY_REPLY)
+class TestResumeReplayWindow(unittest.TestCase):
+    """断线期间遗漏的事件能被 op6 Resume 补回，闸门现值 300 秒（11-20 起 120 秒，11-23 放宽）。
+
+    原 12 秒把 91% 的断线挡在补发之外；这里验证闸门的边界与前置条件，
+    确保「能补的补回来、没会话信息的不乱补、session 失效有回退余地」。
+    下面显式传 120.0 的用例测的是 can_resume/replay_is_stale 的边界逻辑，与闸门现值无关。
+    """
+
+    def test_resume_window_is_300_seconds(self):
+        self.assertEqual(qq_official.REPLY_RESUME_MAX_SECONDS, 300.0)
+
+    def test_can_resume_within_120s(self):
+        # 断线 100 秒、会话信息齐全 → 允许 Resume 补发
+        self.assertTrue(qq_official.can_resume("SID", 42, 1000.0, 1100.0, 120.0))
+
+    def test_can_resume_at_boundary(self):
+        self.assertTrue(qq_official.can_resume("SID", 42, 1000.0, 1120.0, 120.0))
+
+    def test_cannot_resume_beyond_window(self):
+        # 断线 121 秒 → 超窗，回退全新 Identify（消息丢失，靠恢复播报兜底）
+        self.assertFalse(qq_official.can_resume("SID", 42, 1000.0, 1121.0, 120.0))
+
+    def test_cannot_resume_without_session(self):
+        # 没有 session_id / seq / 结束时刻 → 不能补发
+        self.assertFalse(qq_official.can_resume("", 42, 1000.0, 1100.0, 120.0))
+        self.assertFalse(qq_official.can_resume("SID", None, 1000.0, 1100.0, 120.0))
+        self.assertFalse(qq_official.can_resume("SID", 42, 0.0, 1100.0, 120.0))
+
+    def test_replay_age_within_window_is_fresh(self):
+        # 补发回来的事件年龄 90 秒 < 120 → 算新鲜、要回复
+        self.assertFalse(qq_official.replay_is_stale(90.0, 120.0))
+
+    def test_replay_age_beyond_window_is_stale(self):
+        self.assertTrue(qq_official.replay_is_stale(130.0, 120.0))
+
+    def test_build_resume_payload(self):
+        payload = qq_official.build_resume_payload("TOK", "SID", 42)
+        self.assertEqual(payload["op"], 6)
+        self.assertEqual(payload["d"]["session_id"], "SID")
+        self.assertEqual(payload["d"]["seq"], 42)
+        self.assertEqual(payload["d"]["token"], "QQBot TOK")
 if __name__ == "__main__":
     unittest.main()

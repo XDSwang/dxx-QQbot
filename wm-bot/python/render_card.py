@@ -18,6 +18,7 @@ import os
 import re
 import sys
 import time
+import math
 import platform
 import ctypes
 from pathlib import Path
@@ -64,6 +65,18 @@ MAX_H = 2600           # 单张图最大高度，超过就改双栏
 COL_GAP = 40           # 双栏间距
 LINE_H = 34            # 正文行高
 SEC_GAP = 26           # 分组之间的间距
+# 帮助菜单「分组红框文字流」：每个类型（分组）一个红框，框内所有指令+解释
+# 拼成连续文字流按框宽折行、写满整框；框高贴合内容、底部不留空；框间紧密相接。
+# 这样短分组框矮、长分组框高，整张图从上到下没有空白列/空白行。
+BOX_W = 1400               # 红框宽度（宽屏铺开，一行能写更多字、图更扁）
+FLOW_MARGIN = 10           # 画布四周留白（极小，尽量不留空）
+BOX_GAP = 8                # 相邻分组红框之间的间距
+BOX_PAD_X = 18             # 框内左右留白
+BOX_PAD_Y = 12             # 框内上下留白
+BOX_TITLE_H = 40           # 框内标题高度（标题 + 下方横线）
+BOX_LINE_H = 28            # 框内正文行高
+BOX_BORDER = (200, 52, 52)  # 红色边框：帮助卡片里唯一的红色（文字不用红色）
+BOX_MAX_PAGE_H = 2400      # 单页内容高度上限，超过按分组切页
 BODY_SIZE = 21
 SEC_SIZE = 25
 TITLE_SIZE = 32
@@ -373,13 +386,18 @@ def _blocks(text):
     return blocks
 
 
-def _prepare(blocks, draw, fonts, maxw, status=True):
+def _prepare(blocks, draw, fonts, maxw, status=True, line_h=None, sec_gap=None):
     """把每个块折算成「已折行的可视行 + 高度」，供排版与分栏共用一份结果。
 
     两步走：先收集逻辑行（并处理「剩余：」合并到上一行右侧），再按可用宽度折行。
     有右侧时间戳的行要给时间戳预留宽度，否则右对齐的文字会压在正文上。
+    line_h / sec_gap：紧凑多栏模式传较小值收紧留白；缺省用全局行高与分组间距。
     """
     body, sec, _title, right = fonts
+    if line_h is None:
+        line_h = LINE_H
+    if sec_gap is None:
+        sec_gap = SEC_GAP
     prep = []
     for b in blocks:
         logical = []          # {"raw","px","right"}
@@ -406,7 +424,7 @@ def _prepare(blocks, draw, fonts, maxw, status=True):
                              r["px"] if i == 0 else r["px"] + 14))
 
         tsegs = _wrap(draw, _clean(b["title"], status), sec, maxw - 22)
-        h = len(tsegs) * (SEC_SIZE + 6) + 22 + len(rows) * LINE_H + SEC_GAP
+        h = len(tsegs) * (SEC_SIZE + 6) + 22 + len(rows) * line_h + sec_gap
         prep.append({"title": tsegs, "rows": rows, "h": h})
     return prep
 
@@ -444,11 +462,15 @@ def _draw_segments(d, x, y, txt, font, colors):
         cx += d.textlength(seg, font=font)
 
 
-def _draw_block(d, blk, x, y, w, color, fonts, colors=None):
+def _draw_block(d, blk, x, y, w, color, fonts, colors=None, line_h=None, show_bar=True):
     body, sec, _title, right = fonts
+    if line_h is None:
+        line_h = LINE_H
     tsegs = blk["title"]
-    # 色条高度跟着标题行数走
-    d.rounded_rectangle([x, y + 3, x + 5, y + len(tsegs) * (SEC_SIZE + 6) + 3], 2, fill=color)
+    tsegs_h = len(tsegs) * (SEC_SIZE + 6)
+    # 色条高度跟着标题行数走；紧凑多栏模式关掉色条，分组之间只用横线隔开。
+    if show_bar:
+        d.rounded_rectangle([x, y + 3, x + 5, y + tsegs_h + 3], 2, fill=color)
     ty = y
     for seg in tsegs:
         d.text((x + 16, ty), seg, font=sec, fill=INK)
@@ -460,7 +482,7 @@ def _draw_block(d, blk, x, y, w, color, fonts, colors=None):
         if rt:
             rw = d.textlength(rt, font=right)
             d.text((x + w - rw, yy + 5), rt, font=right, fill=MUT)
-        yy += LINE_H
+        yy += line_h
     return yy
 
 
@@ -480,11 +502,12 @@ def _header(img, d, w, title, subtitle, fonts):
 
 
 def render(text, title="星际战甲 · 世界状态", subtitle=None, footer=True,
-           colors=None, foot=None):
+           colors=None, foot=None, grid=False):
     """
     文本 → 卡片 PNG 列表（每项是 bytes）。失败/不可用时返回 None。
     subtitle 不给时自动写「数据源 · 更新时间」，让图自带时间戳。
-    超长处理顺序：单栏 → 双栏 → 分页。
+    超长处理顺序：单栏 → 双栏 → 分页；grid=True 时走「自适应多栏」布局
+    （左右铺开、收紧留白、分组用横线隔开），适合帮助菜单这类纯指令清单。
     colors: {昵称: RGB}，命中昵称按状态上色（WM 行情卡片用）。
     foot: 自定义页脚提示；不给就用世界状态那套默认文案。
     """
@@ -513,6 +536,12 @@ def render(text, title="星际战甲 · 世界状态", subtitle=None, footer=Tru
     # 状态 emoji → 中文标签只在 WM 行情卡片启用（见 _clean 的说明）
     status = colors is not None
     head_h = 34 + TITLE_SIZE + 46 + 26
+
+    # ⓖ 分组红框文字流（帮助菜单专用）：每个类型一个红框，框内指令+解释拼成
+    # 连续文字流按框宽写满；框高贴合内容、框间紧密相接、四周留白极小。
+    if grid:
+        return _emit_flow(text, title, subtitle, foot_txt, fonts, probe, colors)
+
     # ① 单栏
     prep = _prepare(blocks, probe, fonts, W_SINGLE - PAD * 2, status)
     total = head_h + page_h(prep)
@@ -588,6 +617,103 @@ def _emit2(lp, rp, colw, h, title, subtitle, foot, fonts, colors=None):
     if foot:
         d.text((PAD, img.size[1] - PAD - 6), foot, font=fonts[0], fill=MUT)
     return _to_png(img)
+
+
+def _flow_groups(text):
+    """把帮助文本解析成「分组列表」：每组一条指令流，不丢字、不改字。
+
+    对应 build_full_help 的排版约定：
+      - 顶格行（无缩进）= 一个类型分组的标题；
+      - 其后所有缩进行 = 这个类型下的全部内容，逐行按原顺序收进 lines；
+      - 一个分组内的所有行最终拼成「连续文字流」写满同一个红框，不再按指令切小格。
+    返回 [{"title": 标题, "lines": [可视行, ...]}, ...]。
+    """
+    groups = []
+    for raw in _clean_lines_preserved(text).splitlines():
+        if not raw.strip():
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        line = _clean(raw.strip(), False)   # 帮助卡片不做状态词替换（status=False）
+        if not line:
+            continue
+        if indent == 0:
+            groups.append({"title": line, "lines": []})
+        elif groups:
+            groups[-1]["lines"].append(line)
+    # 过滤没有内容行的顶格行（如开头「📖 全部指令一览」总说明，卡片标题已表达）
+    return [g for g in groups if g["lines"]]
+
+
+def _flow_canvas_width():
+    """分组文字流画布宽：极小边距 + 一个完整红框宽。"""
+    return BOX_W + 2 * FLOW_MARGIN
+
+
+def _emit_flow(text, title, subtitle, foot, fonts, probe, colors=None):
+    """分组红框文字流：每个类型一个红框；框内把该组所有行拼成连续文字流，
+    按框宽折行写满，框高贴合内容（底部不留空）；框间紧密相接；四周留白极小。
+    超高时按整组切页。colors 只上蓝字，红色留给框线。
+    """
+    body, sec, _tf, _right = fonts
+    groups = _flow_groups(text)
+    if not groups:
+        return None
+    avail = BOX_W - 2 * BOX_PAD_X
+    head_h = 34 + TITLE_SIZE + 46 + 26
+    # 测量：每组把「指令 + 解释」拼成一段连续文字流，按框宽折行写满。
+    for g in groups:
+        # 用空格把各指令行连起来（解释续行也并进来），_wrap 按宽度填满每行。
+        segs = _wrap(probe, "  ".join(g["lines"]), body, avail)
+        g["segs"] = segs
+        g["h"] = (BOX_TITLE_H + len(segs) * BOX_LINE_H + 2 * BOX_PAD_Y)
+
+    # 逐组纵向堆叠，超高按整组切页。
+    pages, cur, cur_h = [], [], 0.0
+    for g in groups:
+        need = g["h"] + (BOX_GAP if cur else 0)
+        if cur and cur_h + need > BOX_MAX_PAGE_H:
+            pages.append(cur)
+            cur, cur_h = [], 0.0
+            need = g["h"]
+        cur.append(g)
+        cur_h += need
+    if cur:
+        pages.append(cur)
+
+    max_pages = int(os.environ.get("WS_CARD_MAX_PAGES") or 10)
+    out = []
+    for i, pg in enumerate(pages[:max_pages]):
+        content_h = sum(g["h"] for g in pg) + BOX_GAP * (len(pg) - 1)
+        img_h = int(head_h + content_h + (34 if foot else 0) + FLOW_MARGIN)
+        w = _flow_canvas_width()
+        img, d = _new_page(w, img_h)
+        t = title if len(pages) == 1 else f"{title}（{i + 1}/{len(pages)}）"
+        y0 = _header(img, d, w, t, subtitle, fonts)
+        cy = y0
+        for gi, g in enumerate(pg):
+            if gi:
+                cy += BOX_GAP
+            top = int(cy)
+            # 红框包住整个类型
+            d.rounded_rectangle([FLOW_MARGIN, top, w - FLOW_MARGIN,
+                                 int(cy + g["h"])], radius=10,
+                                outline=BOX_BORDER, width=2)
+            # 组内标题 + 下方横线
+            d.text((FLOW_MARGIN + BOX_PAD_X, top + BOX_PAD_Y - 2),
+                   g["title"], font=sec, fill=INK)
+            ly = top + BOX_TITLE_H - 6
+            d.line([(FLOW_MARGIN + BOX_PAD_X, ly), (w - FLOW_MARGIN - BOX_PAD_X, ly)],
+                   fill=HAIR, width=1)
+            # 框内文字流：逐行写满，颜色交给 _draw_segments（蓝字）
+            ty = top + BOX_TITLE_H + 4
+            for seg in g["segs"]:
+                _draw_segments(d, FLOW_MARGIN + BOX_PAD_X, ty, seg, body, colors)
+                ty += BOX_LINE_H
+            cy += g["h"]
+        if foot:
+            d.text((FLOW_MARGIN, img_h - FLOW_MARGIN - 24), foot, font=body, fill=MUT)
+        out.append(_to_png(img))
+    return out
 
 
 def _to_png(img):
