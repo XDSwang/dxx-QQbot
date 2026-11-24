@@ -28,6 +28,7 @@ wm.py — Warframe Market 物品 / 紫卡(Riven) 查询（独立 Python 脚本�
 """
 import os
 import re
+import collections
 import sys
 import io
 import json
@@ -314,7 +315,7 @@ def mock_fetch(type_, name):
             st, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - days * 86400))))
         orders.append(row)
     orders, _, _, _ = _finish_rows(orders)
-    return summarize_selected(select_reachable_extremes(orders), orders)
+    return summarize_selected(select_cheapest_offers(select_reachable_offers(orders)), orders)
 
 
 # --------------------- 中英文翻译（wiki 来源，本地缓存） ---------------------
@@ -1087,37 +1088,68 @@ def _finish_rows(rows):
     return rows, stats, (reachable or rows), ("reachable" if reachable else "all")
 
 
-def select_reachable_extremes(rows):
-    """价格查询展示收窄：只留游戏中/在线，每组各取最低价与最高价两条。
+def select_reachable_offers(rows):
+    """挑出游戏中/在线、可联系上的报价（离线与太久没登录的一律排除）。
 
-    参数：rows = 已排序的挂单列表（每项含 status/rank/price/bidOnly/stale）。
-    返回：收窄后的挂单列表（游戏中最低/最高 + 在线最低/最高，最多 4 条）；
-          同组仅一条时只留一条，最低与最高是同一条时也只留一条；组内无可用单则不产出。
-          离线与太久没登录的卖家一律忽略（价格再低也多半买不到）。
-    副作用：无（纯筛选，不改动入参 rows）。
+    参数：rows = 挂单列表（每项含 rank/status/stale，来自 _status_info）。
+    返回：rank<=1 且非 stale 的报价列表（不改动入参、不改顺序）。
+    副作用：无（纯筛选）。
     """
-    reachable = [r for r in rows
-                 if r.get("rank", RANK_UNKNOWN) <= 1 and not r.get("stale")]
-    picked = []
-    for status in ("ingame", "online"):
-        group = [r for r in reachable if (r.get("status") or "") == status]
-        if not group:
-            continue
-        by_price = sorted(group, key=lambda r: r.get("price") or 0)
-        low, high = by_price[0], by_price[-1]
-        picked.append(low)
-        if high is not low:
-            picked.append(high)
-    return picked
+    return [r for r in rows
+            if r.get("rank", RANK_UNKNOWN) <= 1 and not r.get("stale")]
+
+
+def select_cheapest_offers(offers, limit=10):
+    """从可联系报价里取价格最低的若干条，作为回复里列出的明细。
+
+    参数：offers = select_reachable_offers 的结果（游戏中/在线、非 stale）；
+          limit = 最多列几条（写死 10）。
+    返回：按价格升序排列的最低 limit 条报价；不足 limit 条时按实有条数返回。
+          仅竞价（bidOnly，起拍价不是能直接买到的价）排在同价后面，但数量不足时仍会补入。
+    副作用：无（纯筛选 + 排序，不改动入参 offers）。
+    """
+    by_price = sorted(offers, key=lambda r: (r.get("price") or 0,
+                                             1 if r.get("bidOnly") else 0))
+    return by_price[:limit]
+
+
+def compute_price_stats(offers):
+    """按全部可联系报价算参考价：最低/中位/最多人的价/平均/最高（比单条报价更有参考意义）。
+
+    参数：offers = select_reachable_offers 的结果（游戏中/在线、非 stale）。
+    返回：dict，含 min/median/mode/mode_count/average/highest/sample_count；
+          统计样本优先「能一口价买到」的报价（bidOnly=False），一条都没有才用全部报价，
+          避免 1 铂金起拍价把中位/平均拉歪；offers 为空时各价为 None、计数为 0。
+          众数并列时取较低价（参考价宁可保守）。
+    副作用：无（纯统计）。
+    """
+    buyable = [r["price"] for r in offers if not r.get("bidOnly")]
+    prices = buyable or [r["price"] for r in offers]
+    if not prices:
+        return {"min": None, "median": None, "mode": None, "mode_count": 0,
+                "average": None, "highest": None, "sample_count": 0}
+    freq = collections.Counter(prices)
+    top = max(freq.values())
+    mode = min(p for p, c in freq.items() if c == top)
+    return {
+        "min": min(prices),
+        "median": int(statistics.median(prices)),
+        "mode": mode,
+        "mode_count": top,
+        "average": int(sum(prices) / len(prices)),
+        "highest": max(prices),
+        "sample_count": len(prices),
+    }
 
 
 def summarize_selected(selected, full_rows):
-    """把收窄后的 4 条组装成统一的 result 数据段（供物品/紫卡查询共用）。
+    """把明细 10 条 + 参考价统计组装成统一的 result 数据段（物品/紫卡查询共用）。
 
-    参数：selected = select_reachable_extremes 的结果（游戏中/在线各最低最高）；
-          full_rows = 收窄前的完整挂单列表（stats 统计仍按它算，概览不受影响）。
-    返回：{"price", "median", "unit", "count", "orders", "stats", "priceBasis",
-          "totalCount"} 的数据段字典；selected 为空时 price/median 为 None。
+    参数：selected = select_cheapest_offers 的结果（游戏中/在线里最低 10 条）；
+          full_rows = 收窄前的完整挂单列表（stats 概览仍按它算，含离线总数）。
+    返回：{"price","median","unit","count","orders","stats","priceBasis",
+          "totalCount","stats_ref"} 的数据段字典；price 仍为默认最低可买价，
+          stats_ref 为 compute_price_stats 的参考价统计（基于全部可联系报价）。
     副作用：无（纯组装）。
     """
     stats = {"ingame": 0, "online": 0, "offline": 0, "unknown": 0, "stale": 0}
@@ -1126,17 +1158,19 @@ def summarize_selected(selected, full_rows):
         stats[st] = stats.get(st, 0) + 1
         if r.get("stale"):
             stats["stale"] += 1
+    ref = compute_price_stats(select_reachable_offers(full_rows))
     buyable = [r["price"] for r in selected if not r.get("bidOnly")]
     prices = buyable or [r["price"] for r in selected]
     return {
         "price": prices[0] if prices else None,
-        "median": int(statistics.median(prices)) if prices else None,
+        "median": ref["median"],
         "unit": "铂金",
         "count": len(selected),
         "orders": list(selected),
         "stats": stats,
         "priceBasis": "reachable" if selected else "all",
         "totalCount": len(full_rows),
+        "stats_ref": ref,
     }
 
 
@@ -1187,7 +1221,7 @@ def fetch_item(name):
         if not rows:
             raise RuntimeError(f"「{name}」(slug={slug}) 订单无有效价格")
         rows, _, _, _ = _finish_rows(rows)
-        data = summarize_selected(select_reachable_extremes(rows), rows)
+        data = summarize_selected(select_cheapest_offers(select_reachable_offers(rows)), rows)
         _log(f"slug 命中 {slug}，已记入局部缓存（下次只发 1 个请求）")
         data["url"] = f"https://warframe.market/items/{slug}"   # WM 网页（具体物品页）
         return data
@@ -1267,7 +1301,7 @@ def fetch_riven(name, stat_groups=None, stat_label=""):
     if not rows:
         raise RuntimeError(f"「{name}」拍卖无有效价格")
     rows, _, _, _ = _finish_rows(rows)
-    result = summarize_selected(select_reachable_extremes(rows), rows)
+    result = summarize_selected(select_cheapest_offers(select_reachable_offers(rows)), rows)
     result["url"] = f"https://warframe.market/auctions/riven/{slug}"   # WM 网页（紫卡拍卖页）
     if filter_note:
         result["filterNote"] = filter_note
@@ -1672,16 +1706,23 @@ def _body_lines(result, entry):
         lines.append("没有同时满足全部词条的挂单：少写一个词条再查，或用「紫卡分析」看粗略参考价")
         return lines
     total = d.get("totalCount", len(orders))
-    head = f"WM 在售（共 {total} 条，下面只列游戏中/在线各取最低价与最高价"
+    head = f"WM 在售（共 {total} 条"
     bits = [f"{STATUS_MARK[k]}{STATUS_TEXT[k]} {st[k]}"
             for k in ("ingame", "online") if st.get(k)]
     if bits:
         head += "：" + " · ".join(bits)
     lines.append(head + "）")
-    lines.append("只看游戏中/在线（离线一律忽略）：每组列最低价与最高价，同组内价低在前")
+    ref = d.get("stats_ref") or {}
+    if ref.get("sample_count"):
+        lines.append(
+            f"📊 参考价（{ref['sample_count']} 条游戏中/在线报价）："
+            f"最低 {ref['min']} · 中位 {ref['median']} · "
+            f"最多人 {ref['mode']}（{ref['mode_count']} 人）· "
+            f"平均 {ref['average']} · 最高 {ref['highest']} 铂金")
+    lines.append("明细：游戏中/在线里最低 10 条报价（价低在前，离线忽略）")
     if not orders:
         lines.append("⚠️ 现在没有游戏中/在线的卖家，暂不列出离线报价（多半联系不上）。")
-    for i, o in enumerate(orders[:8], 1):
+    for i, o in enumerate(orders[:10], 1):
         mark = STATUS_MARK.get(o.get("status") or "", "")
         pre = (mark + " ") if mark else ""
         extra = []
@@ -1750,7 +1791,7 @@ def seller_colors(result):
     """返回 {卖家昵称: RGB}，供白底卡片给昵称按在线状态上色。
 
     游戏中 → 红，在线 → 蓝，离线 → 灰。纯文字回复不受影响。
-    只覆盖实际列进回复的报价（游戏中/在线各最低最高，最多 4 条），避免误伤同名文本。
+    只覆盖实际列进回复的报价（游戏中/在线里最低的 10 条），避免误伤同名文本。
     """
     entry = result.get("entry")
     if not entry or result.get("served") in ("translate", "help", "error"):
@@ -1792,7 +1833,7 @@ def format_reply(result):
             "                               元素：火/冰/电/毒/病毒/腐蚀/毒气/磁力/辐射/爆炸\n"
             "                               近战：切割/冲击/穿刺/处决/连击/重击；阵营：对G/对C/对I\n"
             "                             多个简写=全都要有；价格只按全命中统计\n"
-            "                             报价只看游戏中/在线各最低价与最高价（离线忽略）\n"
+            "                             明细列游戏中/在线最低 10 条，另给中位/最多人/平均/最高参考价（离线忽略）\n"
             "  @机器人 翻译 <名称>      中↔英名称翻译（如 翻译 螺钉步枪）\n"
             "  @机器人 翻译 同步        联网拉全量中英对照词库（一次即可，之后查询不再联网）\n"
             "  @机器人 报错 WM|ZK <名称>  数据有误，强制再查一次\n"

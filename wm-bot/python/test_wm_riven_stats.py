@@ -232,8 +232,8 @@ class TestFetchRivenFilter(unittest.TestCase):
         self.assertEqual(r["count"], 1)
         self.assertNotIn("filterNote", r)
 
-    def test_only_reachable_extremes(self):
-        # 展示收窄：离线全丢；游戏中、在线各只留最低价与最高价两条
+    def test_only_reachable_cheapest_ten(self):
+        # 明细只列游戏中/在线里最低 10 条；离线一律忽略（哪怕价格最低）
         self._patch([
             _auction(100, [], status="ingame"),
             _auction(200, [], status="ingame"),
@@ -243,21 +243,41 @@ class TestFetchRivenFilter(unittest.TestCase):
             _auction(1, [], status="offline"),        # 离线最低价，必须被忽略
         ])
         r = wm.fetch_riven("braton")
-        self.assertEqual(r["count"], 4)
-        self.assertEqual([o["price"] for o in r["orders"]], [100, 300, 50, 90])
-        self.assertEqual([o["status"] for o in r["orders"]],
-                         ["ingame", "ingame", "online", "online"])
-        self.assertEqual(r["price"], 100)             # 最低可买价来自游戏中最低
+        self.assertEqual(r["count"], 5)               # 5 条可联系全部列出（不足 10）
+        self.assertEqual([o["price"] for o in r["orders"]], [50, 90, 100, 200, 300])
+        self.assertEqual(r["price"], 50)              # 默认最低价 = 可联系里最低
         self.assertEqual(r["stats"]["offline"], 1)    # 概览仍统计离线总数，只是不列出
 
-    def test_single_reachable_per_group(self):
-        # 每组只有一条时只留一条；最低=最高同一条也只留一条
-        picked = wm.select_reachable_extremes([
-            {"price": 40, "status": "ingame", "rank": 0, "bidOnly": False},
-            {"price": 70, "status": "online", "rank": 1, "bidOnly": False},
-            {"price": 10, "status": "offline", "rank": 2, "bidOnly": False},
-        ])
-        self.assertEqual([o["price"] for o in picked], [40, 70])
+    def test_cheapest_ten_caps_at_ten(self):
+        # 超过 10 条时只列最低 10 条，且离线/太久没登录的不混入
+        rows = [{"price": p, "status": "ingame", "rank": 0, "bidOnly": False}
+                for p in range(100, 85, -1)]          # 100..86 共 15 条
+        rows.append({"price": 1, "status": "offline", "rank": 2, "bidOnly": False})
+        offers = wm.select_reachable_offers(rows)
+        picked = wm.select_cheapest_offers(offers)
+        self.assertEqual(len(picked), 10)
+        self.assertEqual([o["price"] for o in picked], list(range(86, 96)))
+
+    def test_price_stats_reference(self):
+        # 参考价按可联系报价算：中位/众数(并列取低)/平均/最高；竞价起拍价不拉歪样本
+        offers = [
+            {"price": 100, "bidOnly": False}, {"price": 100, "bidOnly": False},
+            {"price": 100, "bidOnly": False}, {"price": 200, "bidOnly": False},
+            {"price": 300, "bidOnly": False},
+            {"price": 1, "bidOnly": True},              # 起拍价：有可买样本时不参与统计
+        ]
+        s = wm.compute_price_stats(offers)
+        self.assertEqual(s["sample_count"], 5)         # 只算 5 条一口价
+        self.assertEqual(s["min"], 100)
+        self.assertEqual(s["median"], 100)
+        self.assertEqual(s["mode"], 100)
+        self.assertEqual(s["mode_count"], 3)
+        self.assertEqual(s["average"], 160)            # (100*3+200+300)/5
+        self.assertEqual(s["highest"], 300)
+
+    def test_price_stats_mode_tie_takes_lower(self):
+        offers = [{"price": p, "bidOnly": False} for p in (50, 50, 70, 70, 90)]
+        self.assertEqual(wm.compute_price_stats(offers)["mode"], 50)
 
     def test_auction_request_uses_price_sort(self):
         # 拍卖搜索必须带 sort_by=price_asc：WM 默认批次只回 100 条且排序不定，
