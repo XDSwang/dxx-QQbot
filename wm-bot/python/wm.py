@@ -262,14 +262,21 @@ class ItemNotFound(RuntimeError):
     """
 
 
-def http_get(path, params=None):
+def http_get(path, params=None, timeout=None):
+    """作用：请求 WM API 并解析 JSON，带同域名 3~5 秒节流。
+
+    参数：path = API 路径；params = 查询参数 dict 或 None；timeout = 超时秒数，None 用默认 HTTP_TIMEOUT
+          （拉取全量 items 等大响应时传更大的值）。
+    返回：解析后的 JSON；404 app.item.notFound 抛 ItemNotFound，其它失败抛 RuntimeError。
+    副作用：发网络请求、推进 api.warframe.market 的节流闸门写盘。
+    """
     url = API + path
     if params:
         url += "?" + urllib.parse.urlencode(params)
     pace_gate("api.warframe.market")
     req = urllib.request.Request(url, headers=HEADERS)
     try:
-        with bot_config.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+        with bot_config.urlopen(req, timeout=timeout or HTTP_TIMEOUT) as resp:
             raw = resp.read()
             if resp.headers.get("Content-Encoding") == "gzip":
                 raw = gzip.decompress(raw)
@@ -648,6 +655,15 @@ LEXICON_DOMAIN = "raw.githubusercontent.com"
 _LEXICON_FILES = ("WF_Dict.json", "WF_Sale.json")
 _LEXICON_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+# WM 官方 items 全量中英对照作为社区词库的补充源（社区源缺新武器时兜底，如 凤殁=Phenmor）。
+# 只在「翻译 同步」这一主动构建缓存的动作里拉一次，不在查价链路调用；走 http_get 的 3~5 秒节流。
+_WFM_ITEMS_PATH = "/v2/items"
+# 全量 items 响应体约数 MB（3893 条带图标字段），查价的 15s 超时不够，同步专用放宽到 40s。
+_WFM_ITEMS_TIMEOUT = _env_int("WM_ITEMS_TIMEOUT", 40, lo=15)
+_WFM_ITEMS_SRC = "wfm-items"
+_BLUEPRINT_EN_SUFFIX = " Blueprint"
+_BLUEPRINT_ZH_SUFFIX = " 蓝图"
+_BLUEPRINT_SLUG_SUFFIX = "_blueprint"
 
 def _lexicon_fetch_json(fn):
     pace_gate(LEXICON_DOMAIN)   # 同域名 3~5 秒节流（与 wiki 分开计）
@@ -712,16 +728,85 @@ def _lexicon_build(dict_rows, sale_rows):
                 stat["slugs"] += 1
     return out, stat
 
+def wm_items_fetch():
+    """作用：从 WM 官方 v2/items 拉全量物品对照原始列表，供社区源缺词时兜底。
+
+    参数：无。
+    返回：items 列表（list[dict]，每条含 slug 与 i18n 中英 name）；失败抛异常。
+    副作用：发一次网络请求到 api.warframe.market（经 http_get 的同域名 3~5 秒节流）。
+    """
+    payload = http_get(_WFM_ITEMS_PATH, timeout=_WFM_ITEMS_TIMEOUT)
+    return payload.get("data") or []
+
+
+def wm_items_build_entries(items):
+    """作用：把 WM items 原始列表转成 英文小写->{en,zh,src,slug} 对照，蓝图条目额外补武器本体键。
+
+    参数：items = wm_items_fetch 返回的 items 列表。
+    返回：对照 dict；对「XX 蓝图 / XX Blueprint」条目额外生成去后缀的本体键（凤殁蓝图→Phenmor/凤殁），
+          因为 WM 紫卡按武器本体归档，查「凤殁」必须能翻到本体名 Phenmor；已存在的键不覆盖。
+    副作用：无（纯字符串转换，不读词库、不发请求、不写文件）。
+    """
+    entries = {}
+    for row in items or []:
+        i18n = row.get("i18n") or {}
+        en = _norm_en((i18n.get("en") or {}).get("name"))
+        zh = _norm_en((i18n.get("zh-hans") or {}).get("name"))
+        slug = _norm_en(row.get("slug"))
+        if not en:
+            continue
+        key = en.lower()
+        if key not in entries:
+            entries[key] = {"en": en, "zh": zh or None, "src": _WFM_ITEMS_SRC, "slug": slug or None}
+        # 蓝图补本体：WM 紫卡按武器本体归档，查「凤殁」要翻到 Phenmor 而非 Phenmor Blueprint。
+        if en.endswith(_BLUEPRINT_EN_SUFFIX):
+            base_en = en[:-len(_BLUEPRINT_EN_SUFFIX)].strip()
+            base_zh = zh[:-len(_BLUEPRINT_ZH_SUFFIX)].strip() if zh.endswith(_BLUEPRINT_ZH_SUFFIX) else None
+            base_slug = slug[:-len(_BLUEPRINT_SLUG_SUFFIX)] if slug.endswith(_BLUEPRINT_SLUG_SUFFIX) else None
+            base_key = base_en.lower()
+            if base_key not in entries:
+                entries[base_key] = {"en": base_en, "zh": base_zh,
+                                     "src": _WFM_ITEMS_SRC, "slug": base_slug}
+    return entries
+
+
 def sync_lexicon():
-    """联网拉全量词库并落盘。返回 (是否成功, 摘要文本)。"""
+    """联网拉全量词库并落盘：社区源(WFA_Lexicon) + WM 官方 items，任一成功即可。返回 (是否成功, 摘要文本)。
+
+    参数：无。
+    返回：(bool, str)——成功标志与摘要；两源各自独立，社区源(GitHub raw，国内常波动)失败时
+          WM items 仍可单独完成同步，失败源在摘要里如实说明。
+    副作用：发网络请求（各域名各自 3~5 秒节流）、写 data/lexicon.json 与 data/i18n.json。
+    """
+    entries = {}
+    stat = {"warframe_no_zh": 0}
+    d = s = []
+    community_error = ""
+    # 社区源：Dict + Sale 两次请求，中间 pace_gate 真等 3~5s。
     try:
         d = _lexicon_fetch_json(_LEXICON_FILES[0])
-        s = _lexicon_fetch_json(_LEXICON_FILES[1])   # 两次之间 pace_gate 真等 3~5s
+        s = _lexicon_fetch_json(_LEXICON_FILES[1])
+        built, bstat = _lexicon_build(d, s)
+        if built:
+            entries.update(built)
+            stat.update(bstat)
     except Exception as e:
-        return False, f"词库同步失败：{e}"
-    entries, stat = _lexicon_build(d, s)
+        community_error = f"社区源失败：{e}"
+    # WM 官方 items：社区源缺新武器时兜底；两源独立，任一成功就不算同步失败。
+    wfm_count = 0
+    wfm_added = 0
+    wfm_error = ""
+    try:
+        wfm_items = wm_items_fetch()
+        wfm_count = len(wfm_items)
+        for k, v in wm_items_build_entries(wfm_items).items():
+            if k not in entries:                     # 先到者优先：社区源在前则保留其对照
+                entries[k] = v
+                wfm_added += 1
+    except Exception as e:
+        wfm_error = f"WM items 失败：{e}"
     if not entries:
-        return False, "词库同步失败：返回数据为空"
+        return False, f"词库同步失败：两源都不可用（{community_error}；{wfm_error}）"
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     save_json(_lexicon_path(), {"entries": entries, "syncedAt": time.time(),
                              "source": LEXICON_BASE})
@@ -731,13 +816,15 @@ def sync_lexicon():
     added = 0
     for k, v in entries.items():
         if k not in mine:
-            mine[k] = {"en": v["en"], "zh": v.get("zh"), "src": "wfa-lexicon"}
+            mine[k] = {"en": v["en"], "zh": v.get("zh"), "src": v.get("src", "wfa-lexicon")}
             added += 1
     if added:
         save_i18n(data)
     return True, (f"✅ 词库同步完成：Dict {len(d)} 条 / Sale {len(s)} 条，"
+                  f"WM items {wfm_count} 条补充 {wfm_added} 条；"
                   f"生成 {len(entries)} 条对照，新增写入 {added} 条；"
-                  f"战甲 {stat['warframe_no_zh']} 条按无中文名处理；"
+                  f"战甲 {stat.get('warframe_no_zh', 0)} 条按无中文名处理；"
+                  f"{community_error}{wfm_error}"
                   f"已缓存到 data/lexicon.json 与 data/i18n.json，之后查询不再联网。")
 
 def lookup_lexicon(token):

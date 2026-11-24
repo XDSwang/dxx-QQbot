@@ -110,6 +110,84 @@ class TestParseCommand(unittest.TestCase):
         self.assertEqual(name, "凤殁")
 
 
+class TestWmItemsLexicon(unittest.TestCase):
+    def _item(self, slug, en, zh):
+        return {"slug": slug, "i18n": {"en": {"name": en}, "zh-hans": {"name": zh}}}
+
+    def test_blueprint_adds_weapon_body(self):
+        # 蓝图条目额外补本体键：凤殁蓝图 -> Phenmor/凤殁，供紫卡按本体归档查询
+        entries = wm.wm_items_build_entries([
+            self._item("phenmor_blueprint", "Phenmor Blueprint", "凤殁 蓝图")])
+        self.assertEqual(entries["phenmor"]["en"], "Phenmor")
+        self.assertEqual(entries["phenmor"]["zh"], "凤殁")
+        self.assertEqual(entries["phenmor"]["slug"], "phenmor")
+
+    def test_body_entry_not_overwritten(self):
+        # 本体条目已存在时不被蓝图去后缀覆盖（本体优先）
+        entries = wm.wm_items_build_entries([
+            self._item("phenmor", "Phenmor", "凤殁"),
+            self._item("phenmor_blueprint", "Phenmor Blueprint", "凤殁 蓝图")])
+        self.assertEqual(entries["phenmor"]["slug"], "phenmor")
+
+    def test_plain_item_keeps_name(self):
+        # 非蓝图条目原样收录，不被误去后缀
+        entries = wm.wm_items_build_entries([
+            self._item("secura_dual_cestra", "Secura Dual Cestra", "保障·锡斯特双枪")])
+        self.assertEqual(entries["secura dual cestra"]["slug"], "secura_dual_cestra")
+        self.assertNotIn("secura dual", entries)
+
+    def test_zh_to_en_uses_wfm_entry(self):
+        # 补充条目进词库后，中文名能翻到紫卡本体名
+        import json
+        import tempfile
+        from pathlib import Path
+        tmp = tempfile.mkdtemp()
+        path = Path(tmp) / "lexicon.json"
+        path.write_text(json.dumps({"entries": {
+            "phenmor": {"en": "Phenmor", "zh": "凤殁", "src": "wfm-items", "slug": "phenmor"}}}),
+            encoding="utf-8")
+        original = wm._lexicon_path
+        wm._lexicon_path = lambda: path
+        try:
+            self.assertEqual(wm.translate_zh_to_en("凤殁"), "Phenmor")
+        finally:
+            wm._lexicon_path = original
+
+    def test_sync_survives_community_source_failure(self):
+        # 社区源(GitHub raw)失败时，WM items 仍能单独完成同步
+        import json
+        import tempfile
+        from pathlib import Path
+        tmp = tempfile.mkdtemp()
+        wm.DATA_DIR = Path(tmp)
+        old_fetch, old_lex, old_data = wm._lexicon_fetch_json, wm.wm_items_fetch, wm.DATA_DIR
+        wm._lexicon_fetch_json = lambda fn: (_ for _ in ()).throw(RuntimeError("raw 超时"))
+        wm.wm_items_fetch = lambda: [self._item("phenmor_blueprint", "Phenmor Blueprint", "凤殁 蓝图")]
+        try:
+            ok, msg = wm.sync_lexicon()
+            self.assertTrue(ok)
+            self.assertIn("凤殁", json.loads((Path(tmp) / "lexicon.json").read_text(encoding="utf-8"))
+                          .get("entries", {}).get("phenmor", {}).get("zh", ""))
+            self.assertIn("社区源失败", msg)
+        finally:
+            wm._lexicon_fetch_json, wm.wm_items_fetch, wm.DATA_DIR = old_fetch, old_lex, old_data
+
+    def test_sync_fails_when_both_sources_down(self):
+        # 两源都失败时返回 False，不落空词库
+        import tempfile
+        from pathlib import Path
+        wm.DATA_DIR = Path(tempfile.mkdtemp())
+        old_fetch, old_lex, old_data = wm._lexicon_fetch_json, wm.wm_items_fetch, wm.DATA_DIR
+        wm._lexicon_fetch_json = lambda fn: (_ for _ in ()).throw(RuntimeError("raw 超时"))
+        wm.wm_items_fetch = lambda: (_ for _ in ()).throw(RuntimeError("WM 超时"))
+        try:
+            ok, msg = wm.sync_lexicon()
+            self.assertFalse(ok)
+            self.assertIn("两源都不可用", msg)
+        finally:
+            wm._lexicon_fetch_json, wm.wm_items_fetch, wm.DATA_DIR = old_fetch, old_lex, old_data
+
+
 class TestFetchRivenFilter(unittest.TestCase):
     def setUp(self):
         self._old_source = wm.SOURCE
