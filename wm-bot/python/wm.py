@@ -314,7 +314,7 @@ def mock_fetch(type_, name):
         row.update(_status_info(
             st, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - days * 86400))))
         orders.append(row)
-    orders, _, _, _ = _finish_rows(orders)
+    orders, _ = _finish_rows(orders)
     return summarize_selected(select_cheapest_offers(select_reachable_offers(orders)), orders)
 
 
@@ -1069,13 +1069,12 @@ def _order_sort_key(r):
 
 
 def _finish_rows(rows):
-    """统一排序 + 汇总。
+    """统一排序 + 汇总各状态条数（供回复概览行用）。
 
-    返回 (rows, stats, samples, basis)：
-      stats   各状态条数（给回复里的概览行用）；
-      samples 计算代表价 / 中位数用的样本：优先「现在就能交易」的报价，
-              一个都没有才退回全部报价（否则最低价永远来自几个月没上线的号）；
-      basis   "reachable" 表示代表价来自在线卖家，"all" 表示全离线仅供参照。
+    参数：rows = 原始挂单列表（原地排序，含 status/stale）。
+    返回：(rows, stats)——rows 按「能否联系→离线时长→能否一口价→价格」排好序，
+          stats 是 ingame/online/offline/unknown/stale 各状态条数。
+    副作用：原地排序入参 rows（调用方后续用的是同一列表）。
     """
     rows.sort(key=_order_sort_key)
     stats = {"ingame": 0, "online": 0, "offline": 0, "unknown": 0, "stale": 0}
@@ -1084,8 +1083,7 @@ def _finish_rows(rows):
         stats[st] = stats.get(st, 0) + 1
         if r.get("stale"):
             stats["stale"] += 1
-    reachable = [r for r in rows if r.get("rank", RANK_UNKNOWN) <= 1 and not r.get("stale")]
-    return rows, stats, (reachable or rows), ("reachable" if reachable else "all")
+    return rows, stats
 
 
 def select_reachable_offers(rows):
@@ -1147,8 +1145,8 @@ def summarize_selected(selected, full_rows):
 
     参数：selected = select_cheapest_offers 的结果（游戏中/在线里最低 10 条）；
           full_rows = 收窄前的完整挂单列表（stats 概览仍按它算，含离线总数）。
-    返回：{"price","median","unit","count","orders","stats","priceBasis",
-          "totalCount","stats_ref"} 的数据段字典；price 仍为默认最低可买价，
+    返回：{"price","median","unit","count","orders","stats","totalCount",
+          "stats_ref"} 的数据段字典；price 仍为默认最低可买价，
           stats_ref 为 compute_price_stats 的参考价统计（基于全部可联系报价）。
     副作用：无（纯组装）。
     """
@@ -1168,7 +1166,6 @@ def summarize_selected(selected, full_rows):
         "count": len(selected),
         "orders": list(selected),
         "stats": stats,
-        "priceBasis": "reachable" if selected else "all",
         "totalCount": len(full_rows),
         "stats_ref": ref,
     }
@@ -1220,7 +1217,7 @@ def fetch_item(name):
             rows.append(row)
         if not rows:
             raise RuntimeError(f"「{name}」(slug={slug}) 订单无有效价格")
-        rows, _, _, _ = _finish_rows(rows)
+        rows, _ = _finish_rows(rows)
         data = summarize_selected(select_cheapest_offers(select_reachable_offers(rows)), rows)
         _log(f"slug 命中 {slug}，已记入局部缓存（下次只发 1 个请求）")
         data["url"] = f"https://warframe.market/items/{slug}"   # WM 网页（具体物品页）
@@ -1294,13 +1291,13 @@ def fetch_riven(name, stat_groups=None, stat_label=""):
             # 全命中为空：宁可只报筛选摘要，也不拿「部分命中」的最低价冒充足价。
             return {
                 "price": None, "median": None, "unit": "铂金", "count": 0,
-                "orders": [], "stats": {}, "priceBasis": "none",
+                "orders": [], "stats": {},
                 "url": f"https://warframe.market/auctions/riven/{slug}",
                 "filterNote": filter_note,
             }
     if not rows:
         raise RuntimeError(f"「{name}」拍卖无有效价格")
-    rows, _, _, _ = _finish_rows(rows)
+    rows, _ = _finish_rows(rows)
     result = summarize_selected(select_cheapest_offers(select_reachable_offers(rows)), rows)
     result["url"] = f"https://warframe.market/auctions/riven/{slug}"   # WM 网页（紫卡拍卖页）
     if filter_note:

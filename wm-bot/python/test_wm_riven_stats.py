@@ -299,7 +299,7 @@ class TestReplyText(unittest.TestCase):
         result = {"served": "fresh", "en": "braton", "zh": "布莱顿", "entry": {
             "type": "riven", "name": "braton", "zh": "布莱顿",
             "data": {"price": None, "count": 0, "orders": [], "stats": {},
-                     "priceBasis": "none", "url": "https://warframe.market/auctions/riven/braton",
+                     "url": "https://warframe.market/auctions/riven/braton",
                      "filterNote": "筛选：双爆+多（全命中 0 条；部分命中 5 条，最低 200 铂金；该武器在售 9 条）"},
             "source": "https://warframe.market/auctions/riven/braton",
             "lastUpdated": "2026-11-23T00:00:00Z", "ts": 0,
