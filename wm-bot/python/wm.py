@@ -1442,6 +1442,41 @@ get_cached_or_schedule = get_cached_or_refresh
 
 
 # ----------------------------- 指令解析 -----------------------------
+# 指令触发词全集（parse_command 归类 type 用）：比 qq_common 的触发词集多收 riven/card/物品/item 别名。
+# 拆分动作与 qq_common.is_wm_command 共用 wm_split_command_head，避免两处对「无空格连写」判定不一致。
+_COMMAND_HEADS_ALL = ("zk", "紫卡", "riven", "card", "wm", "物品", "item", "翻译", "translate", "trans")
+
+
+def wm_split_command_head(text, triggers):
+    """作用：拆出指令开头的触发词与查询名，兼容「触发词紧贴名字」的无空格连写（如 zk凤殁）。
+
+    参数：text = 指令文本（可带前导斜杠，如 "zk凤殁" / "/查询 警报"）；
+          triggers = 允许的触发词集合（大小写不敏感，如 {"zk","wm","紫卡"}）。
+    返回：(head, name) 二元组——head 为命中的小写触发词、name 为去掉触发词后的查询名（strip）；
+          首词没命中且无连写命中时返回 (None, 原文 strip 后)。
+    副作用：无（纯字符串处理，不读词库、不发网络请求、不写文件）。
+    说明：连写分支按触发词长度降序匹配，避免 trans 抢先命中 translate；只放行 ASCII 缩写，
+          中文触发词（紫卡/翻译/物品）紧贴中文名没有明确边界，且「紫卡分析」是独立功能，
+          误拆会抢走它的查询，故中文触发词仍要求空格；有空格时按首 token 精确匹配，行为不变。
+    """
+    raw = (text or "").strip()
+    low = raw.lower()
+    if low.startswith("/"):
+        raw = raw[1:].strip()
+        low = raw.lower()
+    if not raw:
+        return None, ""
+    parts = raw.split(None, 1)
+    first = parts[0].lower()
+    if first in triggers:
+        return first, (parts[1].strip() if len(parts) > 1 else "")
+    for head in sorted(triggers, key=len, reverse=True):
+        # 仅 ASCII 缩写支持无空格连写；中文触发词必须空格分隔（见上「说明」）。
+        if head.isascii() and low.startswith(head) and len(raw) > len(head):
+            return head, raw[len(head):].strip()
+    return None, raw
+
+
 def parse_command(text):
     """解析一条聊天指令。
 
@@ -1458,22 +1493,18 @@ def parse_command(text):
     else:
         rest = t
     rest = rest.lstrip("/").strip()
-    parts = rest.split(None, 1)
-    if not parts:
-        return None
-    head = parts[0].lower()
-    name = parts[1].strip() if len(parts) > 1 else ""
-    if head in ("zk", "紫卡", "riven", "card"):
-        type_ = "riven"
-    elif head in ("wm", "物品", "item"):
-        type_ = "item"
-    elif head in ("翻译", "translate", "trans"):
-        # 翻译 <名称>：只做中↔英名称翻译
-        return {"type": "translate", "name": name, "force": force}
-    else:
+    head, name = wm_split_command_head(rest, _COMMAND_HEADS_ALL)
+    if head is None:
         # 没识别到类型词：整段当作物品名（默认物品）
         type_ = "item"
         name = rest
+    elif head in ("zk", "紫卡", "riven", "card"):
+        type_ = "riven"
+    elif head in ("wm", "物品", "item"):
+        type_ = "item"
+    else:  # 翻译 / translate / trans
+        # 翻译 <名称>：只做中↔英名称翻译
+        return {"type": "translate", "name": name, "force": force}
     for p in ("紫卡", "riven", "card", "物品", "item"):
         name = re.sub(rf"^{p}\s*", "", name, flags=re.I).strip()
     if not name:

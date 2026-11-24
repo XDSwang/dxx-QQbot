@@ -11,6 +11,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import wm
+import qq_common
 
 
 def _auction(price, attrs, buyout=True, status="ingame"):
@@ -82,6 +83,31 @@ class TestParseCommand(unittest.TestCase):
         self.assertEqual(cmd["type"], "item")
         self.assertEqual(cmd["name"], "布莱顿 双爆多")
         self.assertNotIn("stat_groups", cmd)
+
+    def test_zk_joined_without_space(self):
+        # ASCII 缩写紧贴中文武器名：zk凤殁 等价于 zk 凤殁
+        cmd = wm.parse_command("zk凤殁")
+        self.assertEqual(cmd["type"], "riven")
+        self.assertEqual(cmd["name"], "凤殁")
+        self.assertEqual(qq_common.is_wm_command("zk凤殁"), True)
+
+    def test_wm_joined_without_space(self):
+        # 英文物品名同样支持无空格连写
+        cmd = wm.parse_command("wmBoltor")
+        self.assertEqual(cmd["type"], "item")
+        self.assertEqual(cmd["name"], "Boltor")
+
+    def test_chinese_trigger_requires_space(self):
+        # 中文触发词不参与连写：「紫卡分析」不能被拆成 紫卡+分析 抢走独立功能
+        head, _ = wm.wm_split_command_head("紫卡分析", qq_common.WORD_TRIGGERS)
+        self.assertIsNone(head)
+        self.assertEqual(qq_common.is_wm_command("紫卡分析"), False)
+
+    def test_joined_uses_longest_ascii_head(self):
+        # translate 与 trans 并存时取最长，避免 trans 抢先命中
+        head, name = wm.wm_split_command_head("translate凤殁", qq_common.WORD_TRIGGERS)
+        self.assertEqual(head, "translate")
+        self.assertEqual(name, "凤殁")
 
 
 class TestFetchRivenFilter(unittest.TestCase):

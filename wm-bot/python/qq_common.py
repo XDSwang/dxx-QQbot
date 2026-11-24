@@ -585,17 +585,19 @@ def is_ws_command(text):
 
 
 def is_wm_command(text):
-    """判断一条文本是否是 WM 查询指令。"""
+    """判断一条文本是否是 WM 查询指令。
+
+    参数：text = 已剥掉 dxx 前缀的查询文本。
+    返回：True=是 WM 指令；False=闲聊或其它指令。
+    副作用：无；拆分规则复用 wm.wm_split_command_head（ASCII 缩写支持无空格连写，中文触发词须空格）。
+    """
     t = (text or "").strip()
     if not t:
         return False
     low = t.lower()
-    if low.startswith("/"):
-        body = low[1:].strip()
-        first = body.split()[0] if body.split() else ""
-        return first in SLASH_TRIGGERS
-    first = low.split()[0] if low.split() else ""
-    return first in WORD_TRIGGERS
+    triggers = SLASH_TRIGGERS if low.startswith("/") else WORD_TRIGGERS
+    head, _ = wm.wm_split_command_head(t, triggers)
+    return head is not None
 
 
 def strip_query_prefix(text):
