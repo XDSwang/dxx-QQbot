@@ -872,6 +872,11 @@ def item_slug_candidates(name):
     （Boltor Prime -> boltor_prime）在订单接口里返回 404 app.item.notFound；
     真正有订单的是 boltor_prime_set。故按常见后缀做有限探测。
     每个候选都是一次独立 HTTP 请求，逐次经过 pace_gate 的 3~5 秒同域名节流。
+
+    11-25 用户拍板：普通版武器 / 战甲在 WM 大多【不可交易】（burston、
+    excalibur 等 404），用户查「伯斯顿」要能自动落到「伯斯顿P」——
+    非 prime 输入补第三个候选 base_prime_set。它排在最后，正常命中
+    本名 / _set 的查询不会多花任何请求；只有前面全部 404 才多发一次探测。
     """
     base = item_slug(name)
     if not base:
@@ -879,8 +884,11 @@ def item_slug_candidates(name):
     low = (name or "").lower()
     if _PART_RE.search(low):
         return [base]
-    # Prime 系列最常见是整套，优先探测可让多数查询只发 1 个请求
-    cands = [base + "_set", base] if "prime" in low else [base, base + "_set"]
+    if "prime" in low:
+        # Prime 系列最常见是整套，优先探测可让多数查询只发 1 个请求
+        cands = [base + "_set", base]
+    else:
+        cands = [base, base + "_set", base + "_prime_set"]
     out = []
     for c in cands:
         if c not in out:
@@ -1220,6 +1228,17 @@ def fetch_item(name):
         rows, _ = _finish_rows(rows)
         data = summarize_selected(select_cheapest_offers(select_reachable_offers(rows)), rows)
         _log(f"slug 命中 {slug}，已记入局部缓存（下次只发 1 个请求）")
+        # Prime 回退注记：用户输入不含 prime 但命中的是 *_prime_set，说明普通版
+        # 在 WM 不可交易、已自动落到 Prime 整套——必须说清，不然用户以为查的是原词。
+        if "prime" not in (name or "").lower() and slug.endswith("_prime_set"):
+            data["filterNote"] = f"普通版「{name}」在 WM 上不可交易，已自动查 Prime 整套价格"
+            # 交易短语必须写实际成交物（游戏里 Burston 买不了）：slug 转显示名，
+            # 中文优先查词库；词库按「伯斯顿 Prime 套装」这种形态存、没有
+            # "Burston Prime Set" 直译，查不到就用「中文名 + Prime 套装」拼装。
+            data["fallbackEn"] = slug.replace("_", " ").title()
+            zh_base = translate_en_to_zh(name) or name
+            data["fallbackZh"] = (translate_en_to_zh(data["fallbackEn"])
+                                  or f"{zh_base} Prime 套装")
         data["url"] = f"https://warframe.market/items/{slug}"   # WM 网页（具体物品页）
         return data
     raise ItemNotFound(
@@ -1742,14 +1761,18 @@ def _whisper_lines(entry, en, zh):
     """英中两条 /w 发起聊天指令（不带任何来源备注 / 后缀）。
 
     用第 1 家卖家（排序后最优先、能直接交易的那个）；想买别家把 ID 换掉即可。
+    Prime 回退命中时交易名用实际成交物（fallbackEn/fallbackZh）：
+    普通版在游戏里买不了，/w 文案还写原词会导致交易失败。
     """
-    orders = ((entry or {}).get("data") or {}).get("orders") or []
+    d = (entry or {}).get("data") or {}
+    en = d.get("fallbackEn") or en
+    orders = d.get("orders") or []
     if not orders:
         return []
     top = orders[0]
     seller = top.get("seller", "")
     price = top.get("price", "")
-    zh_name = zh if (zh and zh != en) else en
+    zh_name = d.get("fallbackZh") or (zh if (zh and zh != en) else en)
     return [
         f"英文：/w {seller} Hi! I want to buy: {en} for {price} platinum.",
         f"中文：/w {seller} 你好，我想购买 {zh_name} {price} 铂金.",
