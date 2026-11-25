@@ -78,15 +78,20 @@ def _push_priority(ch, tid, key, state, prio, now):
     # 【警报监控信息如下】/【活动监控信息如下】。以前拼成一条带
     # 「🚨 世界状态主推 · 新增 N 条」抬头的消息，抬头不是栏目名 →
     # 标签永远掉进通用的【监控信息如下】，而且和「分开一条条发」的约定相悖。
-    total_added = sum(len(v) for v in added_by_type.values())
-    sent_types, failed_parts, sent_any = [], [], False
+    # 过滤后无匹配的栏目（fissures/steel + 过滤词，条目被数据源清掉）在这里
+    # 静默跳过：不算新增、不进 total_added、不发消息（用户 11-25 拍板）。
+    bodies = {}
     for t in changed:
         try:
             body = text._col_text(state, t, key)
         except Exception:
             body = ""
-        if not body:
+        if not body or text.is_no_match(body):
             continue
+        bodies[t] = body
+    total_added = sum(len(v) for t, v in added_by_type.items() if t in bodies)
+    sent_types, failed_parts, sent_any = [], [], False
+    for t, body in bodies.items():
         x = body + ("\n\n（新增 %d 条 · 即时推送，不等周期；发「停止监控」可关闭）"
                     % total_added)
         ok = False
@@ -336,6 +341,9 @@ def push_once():
         for t, x in parts[:split_max]:
             if query.query_busy():
                 break                       # 用户查询优先：剩下的下轮再发
+            if text.is_no_match(x):
+                continue                    # 过滤后无匹配：静默跳过不发（11-25 拍板）；
+                                            # 不记签名——之后真出现匹配条目时签名自然变化照常推
             sig_t = text.stable_sig(x)
             with st._lock:
                 rec = (st._last_sent.get(key) or {}).get(t)

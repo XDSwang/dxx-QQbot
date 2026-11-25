@@ -138,6 +138,18 @@ def _pick(p, covered):
         return ""
     return p.get("text") or ""
 
+NO_MATCH_MARK = "过滤后当前无匹配"   # worldstate._fmt_fissure_list 过滤后 0 条的占位文案
+
+def is_no_match(s):
+    """判断栏目文本是否为「过滤后无匹配」占位（监控推送层据此静默跳过）。
+
+    用户 2026-11-25 拍板：条目到期时推「都已结束」那条可以发，但数据源刷新
+    清掉过期条目后「按「xxx」过滤后当前无匹配」那条不该发——它不是新信息，
+    只是旧条目消失的副作用。用户主动查询时仍由 worldstate 如实回这句，不受影响。
+    参数：s —— 栏目格式化文本，可为空。返回：bool。副作用：无。
+    """
+    return bool(s) and NO_MATCH_MARK in s
+
 def stable_sig(text):
     """【周期推送专用】剔除倒计时后再签名。
 
