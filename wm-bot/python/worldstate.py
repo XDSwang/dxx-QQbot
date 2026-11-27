@@ -242,6 +242,22 @@ def _fmt_left(v):
     return _human(e - time.time())
 
 
+def _arrive_text(activation):
+    """作用：把「下次抵达时刻」渲染成倒计时文案，未到场类栏目共用。
+    参数：activation 抵达时刻（epoch 秒，或数据源的 $date 结构）。
+    返回：如「1天23小时5分 后抵达」；已过点返回「应已抵达」；取不到返回「未知」。
+    说明：必须传 activation，不能传 expiry —— expiry 是【离场】时刻，
+          拿它当抵达会整体偏移一个到访周期（商人即 48 小时）。
+    """
+    e = _to_epoch(activation)
+    if e is None:
+        return "未知"
+    left = e - time.time()
+    if left <= 0:
+        return "应已抵达"
+    return _human(left) + " 后抵达"
+
+
 def _fmt_when(epoch):
     try:
         return datetime.fromtimestamp(float(epoch)).strftime("%Y-%m-%d %H:%M:%S")
@@ -2029,7 +2045,6 @@ def _fmt_voidtrader(s):
     if not vt:
         return "🛸 虚空商人（白老头）：数据缺失"
     active = vt.get("active")
-    exp = _fmt_left(vt.get("expiry"))
     loc = vt.get("location") or "?"
     inv = vt.get("inventory") or []
     if active:
@@ -2040,7 +2055,7 @@ def _fmt_voidtrader(s):
             cr = it.get("credits")
             out.append(f"  - {name} · {duc} 杜卡德 / {cr} 现金" if duc is not None else f"  - {name}")
     else:
-        out = [f"🛸 虚空商人（白老头）：{exp} 后抵达（地点 {loc}）"]
+        out = [f"🛸 虚空商人（白老头）：{_arrive_text(vt.get('activation'))}（地点 {loc}）"]
     return "\n".join(out)
 
 
@@ -2284,7 +2299,7 @@ def _fmt_varzia(s):
     if not v:
         return "💎 瓦奇娅：（当前无）"
     if not v.get("active"):
-        return f"💎 瓦奇娅：未到场 · {_fmt_left(v.get('activation'))} 后抵达"
+        return f"💎 瓦奇娅：未到场 · {_arrive_text(v.get('activation'))}"
     out = [f"💎 瓦奇娅（原初重生）· {v.get('node') or 'Maroo 的市集'}"
            f" · 剩余 {_fmt_left(v.get('expiry'))}"]
     inv = v.get("inventory") or []
@@ -2320,10 +2335,10 @@ def _fmt_outpost(s):
         return _lack("📡 信使前哨")
     active = o.get("active")
     loc = o.get("location") or ""
-    exp = _fmt_left(o.get("expiry"))
     if active:
         return f"📡 信使前哨：活跃" + (f" · 地点 {loc}" if loc else "")
-    return f"📡 信使前哨：未活跃" + (f" · {exp} 后" if exp else "")
+    text = _arrive_text(o.get("activation"))
+    return "📡 信使前哨：未活跃" + (f" · {text}" if text != "未知" else "")
 
 
 def _fmt_syndicate(s):
