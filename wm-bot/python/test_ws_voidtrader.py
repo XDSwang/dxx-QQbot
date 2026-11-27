@@ -16,6 +16,7 @@
 激活方式：`python3 -m unittest test_ws_voidtrader` 或直接运行本文件。
 """
 import os
+import re
 import sys
 import time
 import unittest
@@ -81,7 +82,9 @@ class TestVoidTraderActive(unittest.TestCase):
         ))
         lines = out.splitlines()
         self.assertEqual(lines[0], "🛸 虚空商人（白老头）：已在 Strata 中继站（共 2 件）")
-        self.assertEqual(lines[1], "-领袖 蓝图 500杜/10万 ｜ 沙暴 蓝图")
+        self.assertIn("领袖 蓝图 500杜/10万", out)
+        self.assertIn("沙暴 蓝图", out)
+        self.assertEqual(len(lines), 2)          # 两件都很短，装在同一行
         self.assertNotIn("后抵达", out)
 
     def test_active_without_inventory_single_line(self):
@@ -130,7 +133,7 @@ class TestVoidTraderFullList(unittest.TestCase):
     def test_rows_within_width(self):
         """每行估算宽度不超过上限 —— 超了卡片会折行，把尾巴挤到下一行。"""
         rows = ws._vt_rows(self._inv(40))
-        self.assertTrue(all(ws._vt_text_units(r) <= ws.VT_ROW_UNITS for r in rows))
+        self.assertTrue(all(ws._vt_text_weight(r) <= ws.VT_ROW_WEIGHT for r in rows))
 
     def test_short_names_pack_three(self):
         """短名字三件一行放得下。"""
@@ -142,6 +145,45 @@ class TestVoidTraderFullList(unittest.TestCase):
         items = [{"item": "很长的物品名字测试用例", "ducats": 100, "credits": 100000}
                  for _ in range(3)]
         self.assertGreater(len(ws._vt_rows(items)), 1)
+
+    def test_same_kind_grouped(self):
+        """同类型商品相邻：靠 icon 判类型，MOD 组整体排在武器组之前。"""
+        items = [
+            {"item": "甲武器", "ducats": 100, "credits": 50000,
+             "icon": "https://x/StoreIcons/Weapons/a.png!00"},
+            {"item": "乙卡片", "ducats": 100, "credits": 50000,
+             "icon": "https://x/Cards/Images/Melee/b.jpg!00"},
+            {"item": "丙武器", "ducats": 100, "credits": 50000,
+             "icon": "https://x/StoreIcons/Weapons/c.png!00"},
+            {"item": "丁卡片", "ducats": 100, "credits": 50000,
+             "icon": "https://x/Cards/Images/Rifle/d.jpg!00"},
+        ]
+        pos = [text for text, _ in ws._vt_ordered_pieces(items)]
+        last_card = max(n for n, t in enumerate(pos) if "卡片" in t)
+        first_weapon = min(n for n, t in enumerate(pos) if "武器" in t)
+        self.assertLess(last_card, first_weapon)   # 两条卡片都排在武器之前（组内聚在一起）
+
+    def test_short_items_first(self):
+        """短件先排：同一类型里名字短的排在前面，长件留到后面补空位。"""
+        items = [{"item": "超长的商品名字示例", "ducats": 1, "credits": 50000},
+                 {"item": "短", "ducats": 1, "credits": 50000}]
+        self.assertIn("短", ws._vt_rows(items)[0])
+
+    def test_pack_never_loses_or_duplicates(self):
+        """装填只重排，不得丢件或重复。"""
+        out = "\n".join(ws._vt_rows(self._inv(40)))
+        for i in range(1, 41):
+            self.assertEqual(out.count("物品%02d" % i), 1)
+
+    def test_rows_capped_at_max_and_says_missing(self):
+        """件数再多也不超过 VT_MAX_ROWS 行正文，并把真漏掉的件数写清楚。"""
+        out = ws._fmt_voidtrader(_vt(True, inventory=self._inv(120)))
+        lines = out.splitlines()
+        self.assertLessEqual(len(lines), ws.VT_MAX_ROWS + 1)     # 标题 + 正文
+        self.assertIn("未显示（已满 %d 行）" % ws.VT_MAX_ROWS, out)
+        shown = sum(r.count("｜") + 1 for r in lines[1:] if not r.strip().startswith("……"))
+        missing = int(re.search(r"另有 (\d+) 件未显示", out).group(1))
+        self.assertEqual(shown + missing, 120)                   # 一件不多一件不少
 
     def test_compact_mode_limits_and_notes(self):
         """一次查很多类型时走精简模式：只列 6 件并注明剩余，避免刷屏。"""

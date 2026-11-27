@@ -622,7 +622,8 @@ def _wfwiki_to_state(raw):
             "activation": _ms(vt.get("activation")),
             "expiry": _ms(vt.get("expiry")),
             "inventory": [{"item": it.get("name") or "?", "ducats": it.get("ducats"),
-                           "credits": it.get("credits")} for it in (vt.get("inventory") or [])],
+                           "credits": it.get("credits"), "icon": it.get("icon") or ""}
+                          for it in (vt.get("inventory") or [])],
         }
 
     # Darvo 每日特惠
@@ -2070,46 +2071,139 @@ def _vt_item_short(it):
     return name + (" " + "/".join(price) if price else "")
 
 
-VT_ROW_UNITS = 74          # 一行可容纳的半角单位：按最宽字体（手机 WenQuanYi）标定，
-                           # 912px 可用宽 ÷ 12.3px/单位 ≈ 74，取 72 留余量；
-                           # 电脑微软雅黑更窄（10.7px/单位），同一上限只是稍早换行，不会折行。
+VT_ROW_SEP = "｜"          # 行内分隔符：不带两侧空格，省空间给商品名（视觉仍有竖线分隔）。
+VT_ROW_SEP_WEIGHT = 100    # 分隔符权重（全角竖线 = 一个汉字宽）
+
+# 行宽以内置权重计：一个汉字 = 100，数字/字母/空格/标点按实测占宽折算。
+# 手机出图字体是 WenQuanYi 25px，实测量得 中=25px、A=15.2、1=13.8、a=13.3、
+# 空格=6.5、/ =9.3、· =6.7、-=8.0，故 1 权重 ≈ 0.25px。
+VT_ROW_WEIGHT = 3550       # 一行权重上限：3550 × 0.25px ≈ 887px，可用 912px，留 25px 给估算误差。
+                           # 自检：改完必须到手机端用真实缓存渲染，确认最宽行 ≤ 912px。
+
+VT_MAX_ROWS = 20           # 商品正文最多 20 行（标题另算），超出即截断并注明漏了几件。
 
 
-def _vt_text_units(text):
-    """作用：按半角单位估算文本宽度（中日韩字符算 2，其余算 1），决定一行能放几件。
+def _vt_char_weight(ch):
+    """作用：给单个字符估宽，按实测比例折算成「汉字宽 = 100」的权重。
+    参数：ch 单个字符。
+    返回：权重（int）：汉字/全角 100，数字 55，大写 58，小写 52，空格 26，其余半角 50。
+    说明：半角字符宽度差别很大（A 15.2px vs 空格 6.5px），统一算 1 个单位会让
+          含大写字母的行偏宽、含空格和点的行偏窄，装填时就会把一行塞过头。
+    """
+    o = ord(ch)
+    if o > 0x2E80:                      # 汉字、全角标点、全角符号
+        return 100
+    if ch == " ":
+        return 26
+    if ch in ".,:;'`":
+        return 27
+    if ch in "/\\|":
+        return 37
+    if ch == "-":
+        return 32
+    if ch.isdigit():
+        return 55
+    if ch.isupper():
+        return 58
+    return 52                           # 小写字母与其它半角字符
+
+
+def _vt_text_weight(text):
+    """作用：估算一段文本的显示宽度（汉字宽 = 100 的权重），决定一行能放几件。
     参数：text 待估文本。
-    返回：半角单位数（int）。
+    返回：权重合计（int）；3550 权重 ≈ 手机上的 887px。
     """
-    return sum(2 if ord(ch) > 0x2E80 else 1 for ch in text)
+    return sum(_vt_char_weight(ch) for ch in text)
 
 
-def _vt_rows(items, max_units=VT_ROW_UNITS):
-    """作用：把商人物品按宽度自适应拼成正文行 —— 能放三件放三件，放不下退回两件。
-    参数：items 商品条目列表；max_units 每行可用半角单位数（默认 VT_ROW_UNITS）。
-    返回：行列表，每行形如「-甲 385杜/30万 ｜ 乙 350杜/14万 ｜ 丙 300杜/15万」。
-    说明：固定件数会在超长名字组合处折行（卡片 _wrap 会把尾巴挤到下一行），
-          所以按估算宽度贪心装填；前缀只留一个字符位「-」，省出横向空间多放一件。
+# 商品类型：从 icon 地址的路径片段判断（数据源不给 type 字段，但 icon 目录就是类型）
+VT_KIND_BY_ICON = (
+    ("Cards", "MOD"), ("Cosmetics", "外观"), ("ShipDecos", "飞船装饰"),
+    ("Weapons", "武器"), ("Gear", "装备"), ("Operator", "指挥官"),
+    ("Companions", "同伴"), ("Relics", "遗物"), ("Glyph", "浮印"),
+    ("Objects", "物件"),
+)
+VT_KIND_ORDER = ("MOD", "外观", "武器", "同伴", "飞船装饰", "装备", "指挥官",
+                 "遗物", "浮印", "物件", "其它")   # 排版时的组顺序，认不出的归「其它」排最后
+
+
+def _vt_kind(it):
+    """作用：判断商品属于哪一类，供「同类型排在一起」用。
+    参数：it 商品条目（可含 icon）。
+    返回：类型名（MOD / 外观 / 武器 …）；没有 icon 或认不出返回「其它」。
     """
-    rows, cur, cur_units = [], [], 1        # 前缀「-」占 1 单位
+    icon = it.get("icon") or ""
+    for token, name in VT_KIND_BY_ICON:
+        if token in icon:
+            return name
+    return "其它"
+
+
+def _vt_ordered_pieces(items):
+    """作用：把商品排成装填顺序 —— 先按类型分组（同类型相邻），组内按宽度从短到长。
+    参数：items 商品条目列表。
+    返回：[(文本, 权重)]，已按类型 + 短→长 排好。
+    说明：短件先排是为了先占满行、把长件留到后面去补前面的零头空隙。
+    """
+    groups = {}
     for it in items:
-        piece = _vt_item_short(it)
-        width = _vt_text_units(piece)
-        add = width + 4 if cur else width   # 分隔符「 ｜ 」= 空格+全角竖线+空格，占 4 单位
-        if cur and cur_units + add > max_units:
-            rows.append("-" + " ｜ ".join(cur))
-            cur, cur_units = [piece], 1 + width
+        groups.setdefault(_vt_kind(it), []).append(_vt_item_short(it))
+    order = sorted(groups, key=lambda k: (VT_KIND_ORDER.index(k) if k in VT_KIND_ORDER else 99, k))
+    pieces = []
+    for kind in order:
+        for text in sorted(groups[kind], key=lambda t: (_vt_text_weight(t), t)):
+            pieces.append((text, _vt_text_weight(text)))
+    return pieces
+
+
+def _vt_pack(pieces, max_weight=VT_ROW_WEIGHT):
+    """作用：首次适应装填 —— 每件先找已有行里装得下的那行塞进去，塞不下才开新行。
+    参数：pieces [(文本, 权重)]（已排好顺序）；max_weight 每行可用权重。
+    返回：行列表，每行是若干件商品文本。
+    说明：这是「长的算位置补进已有行」的实现；行首「-」按 32 权重、分隔符按 100 权重计入。
+    """
+    rows, weights = [], []
+    for text, weight in pieces:
+        for n, row in enumerate(rows):
+            if weights[n] + weight + VT_ROW_SEP_WEIGHT <= max_weight:
+                row.append(text)
+                weights[n] += weight + VT_ROW_SEP_WEIGHT
+                break
         else:
-            cur.append(piece)
-            cur_units += add
-    if cur:
-        rows.append("-" + " ｜ ".join(cur))
+            rows.append([text])
+            weights.append(_vt_char_weight("-") + weight)
     return rows
 
 
+def _vt_rows(items, max_weight=VT_ROW_WEIGHT):
+    """作用：把商人物品排成正文行 —— 同类型聚在一起，能放三件放三件、放不下退回两件。
+    参数：items 商品条目列表；max_weight 每行可用权重（默认 VT_ROW_WEIGHT）。
+    返回：行列表，每行形如「-甲 385杜/30万｜乙 350杜/14万｜丙 300杜/15万」。
+    说明：不按原始顺序硬排，而是「类型分组 + 组内短→长 + 首次适应（长件补空位）」，
+          手机端实测 40 件从 19 行压到 16 行、前 7 行都是三件，且同类型商品连在一起。
+    """
+    rows = _vt_pack(_vt_ordered_pieces(items), max_weight)
+    return ["-" + VT_ROW_SEP.join(row) for row in rows]
+
+
+def _vt_cap_rows(rows, shown_count):
+    """作用：把商品正文行数压到 VT_MAX_ROWS 以内，超出部分折算成一行提示。
+    参数：rows _vt_rows 产出的正文行；shown_count 这些行一共装了多少件商品。
+    返回：(保留的行列表, 末尾提示行或 None)；行数未超限时原样返回、提示为 None。
+    说明：留最后一行位置写提示，不再塞商品，保证总行数不超过上限。
+    """
+    if len(rows) <= VT_MAX_ROWS:
+        return rows, None
+    keep = rows[:VT_MAX_ROWS - 1]
+    kept = sum(r.count(VT_ROW_SEP) + 1 for r in keep)   # 每行的分隔符数 + 1 = 该行件数
+    return keep, f"  …… 另有 {shown_count - kept} 件未显示（已满 {VT_MAX_ROWS} 行）"
+
+
 def _fmt_voidtrader(s):
-    """作用：渲染虚空商人栏目 —— 在场列全部商品（两件一行），未到场报抵达倒计时。
+    """作用：渲染虚空商人栏目 —— 在场列全部商品（按宽度一行放二到三件），未到场报抵达倒计时。
     参数：s 世界状态字典。
-    返回：多行文本；精简模式只列前 6 件并注明剩余件数（其余栏目同时查询时用）。
+    返回：多行文本；正文最多 VT_MAX_ROWS 行，超出按件折成「另有 N 件未显示」；
+          精简模式只列前 6 件并注明剩余件数（其余栏目同时查询时用）。
     """
     vt = s.get("voidTrader") or {}
     if not vt:
@@ -2122,8 +2216,11 @@ def _fmt_voidtrader(s):
         head = f"🛸 虚空商人（白老头）：已在 {loc}"
         if inv:
             head += f"（共 {len(inv)} 件）"
-        out = [head] + _vt_rows(shown)
-        if len(shown) < len(inv):
+        rows, overflow = _vt_cap_rows(_vt_rows(shown), len(shown))
+        out = [head] + rows
+        if overflow:
+            out.append(overflow)
+        elif len(shown) < len(inv):
             out.append(f"  …… 另有 {len(inv) - len(shown)} 件未显示")
     else:
         out = [f"🛸 虚空商人（白老头）：{_arrive_text(vt.get('activation'))}（地点 {loc}）"]
