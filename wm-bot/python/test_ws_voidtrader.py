@@ -7,10 +7,11 @@
 修复：抽出 _arrive_text(activation) 供商人 / 瓦奇娅 / 信使前哨共用，
 已过点回「应已抵达」、取不到回「未知」。
 
-本测试锁死三件事防回归：
+本测试锁死四件事防回归：
 ①倒计时只能按 activation 算，绝不能回退到 expiry；
 ②三种分支文案（未来 / 已过点 / 取不到）符合约定；
-③三个栏目口径一致，不各写一套。
+③三个栏目口径一致，不各写一套；
+④在场时商品全量列出（当初硬截前 10 件，40 件漏 30 件），两件一行，仅精简模式截断。
 激活方式：`python3 -m unittest test_ws_voidtrader` 或直接运行本文件。
 """
 import os
@@ -69,7 +70,7 @@ class TestArriveText(unittest.TestCase):
 
 
 class TestVoidTraderActive(unittest.TestCase):
-    """商人在场分支：只报地点与商品，不出现倒计时。"""
+    """商人在场分支：报地点、总件数与全部商品，不出现倒计时。"""
 
     def test_active_shows_location_and_items(self):
         out = ws._fmt_voidtrader(_vt(
@@ -78,9 +79,8 @@ class TestVoidTraderActive(unittest.TestCase):
                        {"item": "沙暴 蓝图"}],
         ))
         lines = out.splitlines()
-        self.assertEqual(lines[0], "🛸 虚空商人（白老头）：已在 Strata 中继站")
-        self.assertIn("领袖 蓝图 · 500 杜卡德 / 100000 现金", out)
-        self.assertIn("沙暴 蓝图", out)
+        self.assertEqual(lines[0], "🛸 虚空商人（白老头）：已在 Strata 中继站（共 2 件）")
+        self.assertEqual(lines[1], "  - 领袖 蓝图 500杜/10万 ｜ 沙暴 蓝图")
         self.assertNotIn("后抵达", out)
 
     def test_active_without_inventory_single_line(self):
@@ -89,6 +89,62 @@ class TestVoidTraderActive(unittest.TestCase):
 
     def test_missing_node_returns_lack(self):
         self.assertEqual(ws._fmt_voidtrader({}), "🛸 虚空商人（白老头）：数据缺失")
+
+
+class TestWanAndShortItem(unittest.TestCase):
+    """_wan 现金压缩 / _vt_item_short 单件短文本。"""
+
+    def test_wan_units(self):
+        self.assertEqual(ws._wan(100000), "10万")
+        self.assertEqual(ws._wan(275000), "27.5万")
+        self.assertEqual(ws._wan(5000), "5000")
+        self.assertIsNone(ws._wan(None))
+
+    def test_item_short_with_both_prices(self):
+        self.assertEqual(
+            ws._vt_item_short({"item": "压迫点 Prime", "ducats": 385, "credits": 300000}),
+            "压迫点 Prime 385杜/30万")
+
+    def test_item_short_without_price(self):
+        self.assertEqual(ws._vt_item_short({"item": "沙暴 蓝图"}), "沙暴 蓝图")
+
+
+class TestVoidTraderFullList(unittest.TestCase):
+    """全量列出：一件都不能漏（2026-11-27 修复前硬截前 10 件，40 件漏 30 件）。"""
+
+    @staticmethod
+    def _inv(n):
+        return [{"item": "物品%02d" % i, "ducats": 100 + i, "credits": 50000}
+                for i in range(1, n + 1)]
+
+    def test_all_40_listed(self):
+        out = ws._fmt_voidtrader(_vt(True, inventory=self._inv(40)))
+        for i in range(1, 41):
+            self.assertIn("物品%02d" % i, out)
+        self.assertIn("（共 40 件）", out)
+        self.assertNotIn("未显示", out)          # 全量时不该有省略提示
+
+    def test_two_items_per_line(self):
+        lines = ws._fmt_voidtrader(_vt(True, inventory=self._inv(4))).splitlines()
+        self.assertEqual(len(lines), 3)          # 标题 + 2 行
+        self.assertIn("｜", lines[1])
+
+    def test_odd_count_last_line_single(self):
+        lines = ws._fmt_voidtrader(_vt(True, inventory=self._inv(3))).splitlines()
+        self.assertEqual(len(lines), 3)          # 标题 + 2 行，末行只一件
+        self.assertNotIn("｜", lines[2])
+
+    def test_compact_mode_limits_and_notes(self):
+        """一次查很多类型时走精简模式：只列 6 件并注明剩余，避免刷屏。"""
+        old = ws._COMPACT
+        ws._COMPACT = True
+        try:
+            out = ws._fmt_voidtrader(_vt(True, inventory=self._inv(40)))
+            self.assertIn("另有 34 件未显示", out)
+            self.assertIn("物品06", out)
+            self.assertNotIn("物品07", out)
+        finally:
+            ws._COMPACT = old
 
 
 class TestVoidTraderNotActive(unittest.TestCase):

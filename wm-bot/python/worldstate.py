@@ -2040,7 +2040,50 @@ def _fmt_nightwave(s):
     return "\n".join(out)
 
 
+def _wan(n):
+    """作用：把现金数量压成「万」为单位，控制商人商品行的长度。
+    参数：n 现金数（int/float，可为 None）。
+    返回：如 100000→「10万」、25000→「2.5万」、5000→「5000」；非数字返回 None。
+    """
+    if not isinstance(n, (int, float)):
+        return None
+    if n >= 10000:
+        return f"{n / 10000.0:g}万"
+    return str(int(n))
+
+
+def _vt_item_short(it):
+    """作用：把一件商人物品压成单行短文本（名字 + 杜卡德 / 现金）。
+    参数：it 商品条目，含 item / ducats / credits。
+    返回：如「压迫点 Prime 385杜/30万」；两种价格都缺时只回名字。
+    """
+    name = it.get("item") or "?"
+    price = []
+    duc = it.get("ducats")
+    cr = _wan(it.get("credits"))
+    if duc is not None:
+        price.append(f"{duc}杜")
+    if cr is not None:
+        price.append(cr)
+    return name + (" " + "/".join(price) if price else "")
+
+
+def _vt_rows(items):
+    """作用：把商人物品按两件一行拼成正文行，兼顾信息完整与消息长度。
+    参数：items 商品条目列表。
+    返回：行列表，每行形如「  - 甲 385杜/30万 ｜ 乙 350杜/14万」；奇数件时末行只放一件。
+    """
+    rows = []
+    for i in range(0, len(items), 2):
+        rows.append("  - " + " ｜ ".join(_vt_item_short(x) for x in items[i:i + 2]))
+    return rows
+
+
 def _fmt_voidtrader(s):
+    """作用：渲染虚空商人栏目 —— 在场列全部商品（两件一行），未到场报抵达倒计时。
+    参数：s 世界状态字典。
+    返回：多行文本；精简模式只列前 6 件并注明剩余件数（其余栏目同时查询时用）。
+    """
     vt = s.get("voidTrader") or {}
     if not vt:
         return "🛸 虚空商人（白老头）：数据缺失"
@@ -2048,12 +2091,13 @@ def _fmt_voidtrader(s):
     loc = vt.get("location") or "?"
     inv = vt.get("inventory") or []
     if active:
-        out = [f"🛸 虚空商人（白老头）：已在 {loc}"]
-        for it in inv[:_cap(10, 3)]:
-            name = it.get("item") or "?"
-            duc = it.get("ducats")
-            cr = it.get("credits")
-            out.append(f"  - {name} · {duc} 杜卡德 / {cr} 现金" if duc is not None else f"  - {name}")
+        shown = inv[:_cap(len(inv), 6)]
+        head = f"🛸 虚空商人（白老头）：已在 {loc}"
+        if inv:
+            head += f"（共 {len(inv)} 件）"
+        out = [head] + _vt_rows(shown)
+        if len(shown) < len(inv):
+            out.append(f"  …… 另有 {len(inv) - len(shown)} 件未显示")
     else:
         out = [f"🛸 虚空商人（白老头）：{_arrive_text(vt.get('activation'))}（地点 {loc}）"]
     return "\n".join(out)
