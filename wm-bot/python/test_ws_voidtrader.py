@@ -11,7 +11,8 @@
 ①倒计时只能按 activation 算，绝不能回退到 expiry；
 ②三种分支文案（未来 / 已过点 / 取不到）符合约定；
 ③三个栏目口径一致，不各写一套；
-④在场时商品全量列出（当初硬截前 10 件，40 件漏 30 件），两件一行，仅精简模式截断。
+④在场时商品全量列出（当初硬截前 10 件，40 件漏 30 件），按宽度自适应每行最多三件，
+  仅精简模式截断。
 激活方式：`python3 -m unittest test_ws_voidtrader` 或直接运行本文件。
 """
 import os
@@ -80,7 +81,7 @@ class TestVoidTraderActive(unittest.TestCase):
         ))
         lines = out.splitlines()
         self.assertEqual(lines[0], "🛸 虚空商人（白老头）：已在 Strata 中继站（共 2 件）")
-        self.assertEqual(lines[1], "  - 领袖 蓝图 500杜/10万 ｜ 沙暴 蓝图")
+        self.assertEqual(lines[1], "-领袖 蓝图 500杜/10万 ｜ 沙暴 蓝图")
         self.assertNotIn("后抵达", out)
 
     def test_active_without_inventory_single_line(self):
@@ -92,13 +93,15 @@ class TestVoidTraderActive(unittest.TestCase):
 
 
 class TestWanAndShortItem(unittest.TestCase):
-    """_wan 现金压缩 / _vt_item_short 单件短文本。"""
+    """_money_short 现金压缩 / _vt_item_short 单件短文本。"""
 
-    def test_wan_units(self):
-        self.assertEqual(ws._wan(100000), "10万")
-        self.assertEqual(ws._wan(275000), "27.5万")
-        self.assertEqual(ws._wan(5000), "5000")
-        self.assertIsNone(ws._wan(None))
+    def test_money_units(self):
+        self.assertEqual(ws._money_short(100000), "10万")
+        self.assertEqual(ws._money_short(275000), "27.5万")
+        self.assertEqual(ws._money_short(5000), "5千")
+        self.assertEqual(ws._money_short(150), "1.5百")
+        self.assertEqual(ws._money_short(99), "99")
+        self.assertIsNone(ws._money_short(None))
 
     def test_item_short_with_both_prices(self):
         self.assertEqual(
@@ -110,7 +113,7 @@ class TestWanAndShortItem(unittest.TestCase):
 
 
 class TestVoidTraderFullList(unittest.TestCase):
-    """全量列出：一件都不能漏（2026-11-27 修复前硬截前 10 件，40 件漏 30 件）。"""
+    """全量列出 + 宽度自适应：一件都不能漏（修复前硬截前 10 件，40 件漏 30 件）。"""
 
     @staticmethod
     def _inv(n):
@@ -124,15 +127,21 @@ class TestVoidTraderFullList(unittest.TestCase):
         self.assertIn("（共 40 件）", out)
         self.assertNotIn("未显示", out)          # 全量时不该有省略提示
 
-    def test_two_items_per_line(self):
-        lines = ws._fmt_voidtrader(_vt(True, inventory=self._inv(4))).splitlines()
-        self.assertEqual(len(lines), 3)          # 标题 + 2 行
-        self.assertIn("｜", lines[1])
+    def test_rows_within_width(self):
+        """每行估算宽度不超过上限 —— 超了卡片会折行，把尾巴挤到下一行。"""
+        rows = ws._vt_rows(self._inv(40))
+        self.assertTrue(all(ws._vt_text_units(r) <= ws.VT_ROW_UNITS for r in rows))
 
-    def test_odd_count_last_line_single(self):
-        lines = ws._fmt_voidtrader(_vt(True, inventory=self._inv(3))).splitlines()
-        self.assertEqual(len(lines), 3)          # 标题 + 2 行，末行只一件
-        self.assertNotIn("｜", lines[2])
+    def test_short_names_pack_three(self):
+        """短名字三件一行放得下。"""
+        items = [{"item": "甲", "ducats": 1, "credits": 1000} for _ in range(3)]
+        self.assertEqual(len(ws._vt_rows(items)), 1)
+
+    def test_long_names_fall_back_to_two(self):
+        """超长名字不硬塞三件，自动降为两件一行。"""
+        items = [{"item": "很长的物品名字测试用例", "ducats": 100, "credits": 100000}
+                 for _ in range(3)]
+        self.assertGreater(len(ws._vt_rows(items)), 1)
 
     def test_compact_mode_limits_and_notes(self):
         """一次查很多类型时走精简模式：只列 6 件并注明剩余，避免刷屏。"""

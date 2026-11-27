@@ -2040,15 +2040,17 @@ def _fmt_nightwave(s):
     return "\n".join(out)
 
 
-def _wan(n):
-    """作用：把现金数量压成「万」为单位，控制商人商品行的长度。
+def _money_short(n):
+    """作用：把现金数量压成「万 / 千 / 百」单位，压缩商人商品行长度。
     参数：n 现金数（int/float，可为 None）。
-    返回：如 100000→「10万」、25000→「2.5万」、5000→「5000」；非数字返回 None。
+    返回：如 100000→「10万」、275000→「27.5万」、5000→「5千」、150→「1.5百」、
+          99→「99」；非数字返回 None。
     """
     if not isinstance(n, (int, float)):
         return None
-    if n >= 10000:
-        return f"{n / 10000.0:g}万"
+    for unit, size in (("万", 10000), ("千", 1000), ("百", 100)):
+        if n >= size:
+            return f"{round(n / size, 1):g}{unit}"
     return str(int(n))
 
 
@@ -2060,7 +2062,7 @@ def _vt_item_short(it):
     name = it.get("item") or "?"
     price = []
     duc = it.get("ducats")
-    cr = _wan(it.get("credits"))
+    cr = _money_short(it.get("credits"))
     if duc is not None:
         price.append(f"{duc}杜")
     if cr is not None:
@@ -2068,14 +2070,39 @@ def _vt_item_short(it):
     return name + (" " + "/".join(price) if price else "")
 
 
-def _vt_rows(items):
-    """作用：把商人物品按两件一行拼成正文行，兼顾信息完整与消息长度。
-    参数：items 商品条目列表。
-    返回：行列表，每行形如「  - 甲 385杜/30万 ｜ 乙 350杜/14万」；奇数件时末行只放一件。
+VT_ROW_UNITS = 74          # 一行可容纳的半角单位：按最宽字体（手机 WenQuanYi）标定，
+                           # 912px 可用宽 ÷ 12.3px/单位 ≈ 74，取 72 留余量；
+                           # 电脑微软雅黑更窄（10.7px/单位），同一上限只是稍早换行，不会折行。
+
+
+def _vt_text_units(text):
+    """作用：按半角单位估算文本宽度（中日韩字符算 2，其余算 1），决定一行能放几件。
+    参数：text 待估文本。
+    返回：半角单位数（int）。
     """
-    rows = []
-    for i in range(0, len(items), 2):
-        rows.append("  - " + " ｜ ".join(_vt_item_short(x) for x in items[i:i + 2]))
+    return sum(2 if ord(ch) > 0x2E80 else 1 for ch in text)
+
+
+def _vt_rows(items, max_units=VT_ROW_UNITS):
+    """作用：把商人物品按宽度自适应拼成正文行 —— 能放三件放三件，放不下退回两件。
+    参数：items 商品条目列表；max_units 每行可用半角单位数（默认 VT_ROW_UNITS）。
+    返回：行列表，每行形如「-甲 385杜/30万 ｜ 乙 350杜/14万 ｜ 丙 300杜/15万」。
+    说明：固定件数会在超长名字组合处折行（卡片 _wrap 会把尾巴挤到下一行），
+          所以按估算宽度贪心装填；前缀只留一个字符位「-」，省出横向空间多放一件。
+    """
+    rows, cur, cur_units = [], [], 1        # 前缀「-」占 1 单位
+    for it in items:
+        piece = _vt_item_short(it)
+        width = _vt_text_units(piece)
+        add = width + 4 if cur else width   # 分隔符「 ｜ 」= 空格+全角竖线+空格，占 4 单位
+        if cur and cur_units + add > max_units:
+            rows.append("-" + " ｜ ".join(cur))
+            cur, cur_units = [piece], 1 + width
+        else:
+            cur.append(piece)
+            cur_units += add
+    if cur:
+        rows.append("-" + " ｜ ".join(cur))
     return rows
 
 
