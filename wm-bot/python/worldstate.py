@@ -366,9 +366,53 @@ def get_cache():
     return c
 
 
+_ARB_RECHECK_AT = 0.0   # 仲裁就地重算的下次允许时刻（表覆盖不到时节流，防反复读大文件）
+
+
+def _arbitration_stale(state, now=None):
+    """缓存里的仲裁是否已过换图时刻（过了就得按本地轮换表算下一格）。
+
+    参数：state —— 全量 state（可为 None）；now —— 判定时刻，None 取当前。
+    返回：True = 已过换图时刻 / 没有仲裁数据。
+    副作用：无（只读传入的 dict）。
+    """
+    a = (state or {}).get("arbitration") or {}
+    exp = _to_epoch(a.get("expiry"))
+    if exp is None:
+        return True
+    now = float(now if now is not None else time.time())
+    return exp <= now
+
+
 def get_state():
-    """合并后的全量 state，供各格式化函数直接用。"""
-    return get_cache().get("data")
+    """合并后的全量 state，供各格式化函数直接用。
+
+    仲裁是【本地轮换表推算】出来的，整点换图那一刻就能算出下一格，不必等
+    世界状态全量刷新 —— 全量刷新要等其他条目到期才触发，实测可能滞后十几
+    分钟，这期间推送会一直显示上一格的旧节点（用户看到「游戏里已换图、
+    推送还是旧任务」就是这个原因）。所以这里对已过换图时刻的仲裁就地重算。
+    只读轮换表缓存、纯计算，【永不发请求】；表本身覆盖不到时保留原值，
+    交给主循环的全量刷新去更新表。
+    参数：无。
+    返回：全量 state（dict），无缓存时为 None。
+    副作用：无（只就地替换返回对象里的 arbitration，不写盘）。
+    """
+    global _ARB_RECHECK_AT
+    s = get_cache().get("data")
+    if isinstance(s, dict) and _arbitration_stale(s) and time.time() >= _ARB_RECHECK_AT:
+        try:
+            tables = _arbi_read()
+            a = _arbi_calc(tables, time.time()) if tables else None
+            if a:
+                s["arbitration"] = a
+            else:
+                # 轮换表覆盖不到当前时刻：60 秒后再试。否则每 10 秒重读一次
+                # 400KB 的表，白耗手机 IO。
+                _ARB_RECHECK_AT = time.time() + 60
+        except Exception as e:
+            _ARB_RECHECK_AT = time.time() + 60
+            _log(f"仲裁就地重算失败（保留缓存原值）：{e}")
+    return s
 
 
 def get_queue():
