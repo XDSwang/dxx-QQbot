@@ -21,6 +21,8 @@ wm.py — Warframe Market 物品 / 紫卡(Riven) 查询（独立 Python 脚本�
       绝不把几天/几个月前的旧缓存当结果发出去；刷新失败则明确报错，不拿旧数据顶包；
     - 3~5 秒礼貌限流（文件持久 data/pace.json，断开/重启仍生效）：
       每个 HTTP 请求（含订单列表）都先过 pace_gate，mock 演示也真等；
+      「同一目标」= 域名 + 它解析到的 IP，同 IP 的不同域名共用一份间隔
+      （实测 worldstate.wf.wiki / arbi.wf.wiki 都是 47.108.30.20）；
     - 刷新失败：用户这次只尝试 1 次并立即收到明确报错（主线程不阻塞），
       1/3/7 分钟重试（累计最多 4 次）交给后台线程继续，成功后自动写缓存；
       CLI 手动运行 python wm.py 时仍走完整阻塞重试，人工等得起；
@@ -29,6 +31,7 @@ wm.py — Warframe Market 物品 / 紫卡(Riven) 查询（独立 Python 脚本�
 import os
 import re
 import collections
+import socket
 import sys
 import io
 import json
@@ -42,6 +45,11 @@ import urllib.request
 import urllib.error
 import statistics
 from pathlib import Path
+
+try:                      # Unix（Termux / Linux / macOS）：跨进程 flock
+    import fcntl
+except ImportError:       # Windows：只保证进程内互斥
+    fcntl = None
 
 import config as bot_config          # 同目录 data/config.txt（纯文本、带注释，零依赖）
 bot_config.apply()                   # 补进环境变量；已存在的 env 优先、不被覆盖
@@ -152,9 +160,25 @@ def load_json(p, default):
 
 
 def save_json(p, obj):
+    """原子写 JSON：先写临时文件再 os.replace 替换。
+
+    直接 open(w) 覆盖有两处风险，都会让「节流记录」失准：
+    ① 写到一半进程被杀 → 文件残缺，load_json 回退默认值，节流失效；
+    ② 两个进程/线程同时读改写 → 后写的覆盖先写的，丢掉刚记录的访问时刻。
+    临时文件名带 pid + 线程号，避免并发互相踩。
+    参数：p —— 目标路径；obj —— 要写入的对象（需可 JSON 序列化）。
+    副作用：在目标同目录产生临时文件，成功后替换目标、失败残留临时文件。
+    """
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    with open(p, "w", encoding="utf-8") as f:
+    tmp = "%s.%d.%d.tmp" % (p, os.getpid(), threading.get_ident())
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(obj, f, ensure_ascii=False, indent=2)
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except Exception:
+            pass
+    os.replace(tmp, p)
 
 
 def _entry_is_real(entry):
@@ -183,15 +207,164 @@ def _log(msg):
 
 
 # --------------------- 礼貌限流（文件持久） ---------------------
-# 三个原子函数，所有域名（WM / 世界状态 / wiki / 词库 / 特殊任务）共用同一套：
-#   pace_last_access(domain)  查询某域名上次访问时间（没访问过返回 0.0）
-#   pace_record(domain, when) 记录某域名本次访问时间（文件不存在自动建）
+# 所有出网（WM / 世界状态 / wiki / 词库 / 特殊任务）共用同一套节流：
+#   pace_last_access(domain)  查询某目标上次访问时间（没访问过返回 0.0）
+#   pace_record(domain, when) 记录某目标本次访问时间（文件不存在自动建）
 #   pace_gate_ex(domain, lo, hi) 阻塞节流：查上次 → 算间隔 → 必要时 sleep → 记录本次
-# pace.json 格式：扁平的 {域名: 上次访问时间(epoch 秒)}，按域名键查/改。
+# pace.json 格式：扁平的 {键: 上次访问时间(epoch 秒)}，键有两种：
+#   ① 域名键，如 "api.warframe.market"；
+#   ② IP 键，如 "ip:47.108.30.20"（前缀 ip: 避免与域名撞键）。
+# 【同 IP 的不同域名算同一目标】：实测 worldstate.wf.wiki / arbi.wf.wiki /
+# todo.wf.wiki 全解析到 47.108.30.20，本质是同一台服务器；只按域名分键会让
+# 三个「域名」各自计时，可能在同一秒内连打这台机器 3 次。所以每次访问同时占
+# 用「域名键 + 它解析到的 IP 键」，取两者中最新的时刻算间隔。
+
+_ipv4_re = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+_IP_CACHE = {}               # 主机名 -> (IPv4 或 None, 解析时刻)
+_IP_OK_TTL = 3600.0          # 解析成功缓存 1 小时
+_IP_FAIL_TTL = 300.0         # 解析失败缓存 5 分钟（别每 3 秒重试 DNS）
+_pace_lock = threading.Lock()
+
+
+def resolve_host_ip(host):
+    """把主机名解析成 IPv4，供「同 IP 算同一目标」的节流使用。
+
+    - 已经是 IPv4 字面量：原样返回，不发 DNS 查询；
+    - 主机名带端口（如 "example.com:8443"）：先剥掉端口再解析；
+    - 解析失败：返回 None，调用方退回「只按域名」节流，绝不因为 DNS 失败就跳过等待。
+    参数：host —— 主机名或 IPv4（可带端口）。
+    返回：IPv4 字符串或 None。
+    副作用：首次解析会做一次 DNS 查询并缓存结果（成功 1 小时 / 失败 5 分钟）。
+    """
+    h = (host or "").strip().lower()
+    if not h:
+        return None
+    if h.count(":") == 1:                    # 带端口；IPv6 字面量含多个冒号，不在这里处理
+        h = h.rsplit(":", 1)[0]
+    if _ipv4_re.match(h):
+        return h
+    now = time.time()
+    hit = _IP_CACHE.get(h)
+    if hit:
+        ip, ts = hit
+        ttl = _IP_OK_TTL if ip else _IP_FAIL_TTL
+        if now - ts < ttl:
+            return ip
+    try:
+        ip = socket.gethostbyname(h)
+    except Exception:
+        ip = None
+    _IP_CACHE[h] = (ip, now)
+    return ip
+
+
+def _pace_host_keys(host):
+    """一次访问要占用的全部节流键（域名键 + IP 键）。
+
+    参数：host —— 主机名（可带端口）。
+    返回：键列表；解析不到 IP 时只含域名键。
+    副作用：可能触发一次 DNS 解析（由 resolve_host_ip 缓存）。
+    """
+    key = (host or "").strip().lower()
+    if not key:
+        return []
+    if _ipv4_re.match(key):              # 本来就是 IP：只占 ip: 键，不重复写一份裸 IP 键
+        return ["ip:" + key]
+    keys = [key]
+    ip = resolve_host_ip(host)
+    if ip and ("ip:" + ip) not in keys:
+        keys.append("ip:" + ip)
+    return keys
+
+
+def _pace_last_of_keys(keys):
+    """取这些键里【最近一次访问时刻】（epoch 秒）。没记录 / 损坏 / 未来时间返回 0.0。"""
+    data = load_json(PACE_FILE, {})
+    now = time.time()
+    best = 0.0
+    for k in keys:
+        try:
+            v = float(data.get(k, 0.0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if 0 < v <= now and v > best:        # 未来时间 = 时钟回拨，按没访问过处理
+            best = v
+    return best
+
+
+def _pace_record_keys(keys, when=None):
+    """把这些键的访问时刻一起写回 pace.json，其它键原样保留。"""
+    t = float(when) if when is not None else time.time()
+    data = load_json(PACE_FILE, {})
+    for k in keys:
+        data[k] = t
+    save_json(PACE_FILE, data)
+    return t
+
+
+def _pace_lock_path():
+    """跨进程节流锁文件的路径（放主目录，不放 data/）。
+
+    为什么不放 data/：手机 /sdcard 是 fuse，实测两件事都不可行 ——
+    ① flock 直接 OSError(38, 'Function not implemented')，跨进程锁静默失效；
+    ② 退而用 mkdir 轮询抢锁时，每次 stat 目录要几百毫秒，3~5 秒的等待被拖成
+      几十秒（实测 78 秒）。
+    主目录（Termux 的 /data/data/.../home、桌面的用户目录）是 ext4 / NTFS，
+    flock 又快又可靠，且进程被杀时内核自动释放锁，不会留残留。
+    可用环境变量 WM_PACE_LOCK_DIR 指定目录（多副本部署想各自独立时用）。
+    参数：无。
+    返回：Path；建不出目录时返回 None（调用方退回进程内互斥）。
+    """
+    base = (os.environ.get("WM_PACE_LOCK_DIR") or "").strip()
+    d = Path(base) if base else (Path.home() / ".cache" / "wf-bot")
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        return d / "pace.lock"
+    except Exception:
+        return None
+
+
+class _PaceGuard(object):
+    """节流的互斥区间：进程内 threading 锁 + 跨进程 flock。
+
+    必须把「读上次 → 算等待 → sleep → 写本次」整段都圈进来：否则两个调用方会
+    读到同一个旧时刻、各睡同样的时长，然后同时发请求，节流形同虚设。
+    flock 阻塞等锁，持有者进程被杀时内核自动释放，无残留、无需超时清理。
+    """
+
+    def __enter__(self):
+        _pace_lock.acquire()
+        self._fh = None
+        path = _pace_lock_path()
+        if path is not None and fcntl is not None:
+            try:
+                self._fh = open(str(path), "a+")
+                fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX)
+            except Exception:
+                if self._fh is not None:
+                    try:
+                        self._fh.close()
+                    except Exception:
+                        pass
+                self._fh = None       # 建不了锁文件：退回进程内互斥，别影响出网
+        return self
+
+    def __exit__(self, *exc):
+        if self._fh is not None:
+            try:
+                fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                self._fh.close()
+            except Exception:
+                pass
+        _pace_lock.release()
+        return False
 
 
 def pace_last_access(domain):
-    """查询某域名【上次访问时间】（epoch 秒）。
+    """查询某目标【上次访问时间】（epoch 秒）。
 
     - 文件不存在 / 没有该域名记录：返回 0.0（表示没访问过）；
     - 有记录：返回该域名上次访问的真实时刻（秒，epoch）；
@@ -215,24 +388,23 @@ def pace_record(domain, when=None):
     - 文件 / 目录不存在：自动创建（save_json 内部已 mkdir）；
     - 其它域名的记录原样保留，只改这一个域名的键。
     用于「自己已经 sleep 过、只想登记一次访问」的场景；
-    pace_gate_ex 内部也用它写盘。
+    pace_gate_ex 内部用 _pace_record_keys 一起写「域名键 + IP 键」。
     """
-    t = float(when) if when is not None else time.time()
-    data = load_json(PACE_FILE, {})
-    data[domain] = t
-    save_json(PACE_FILE, data)
-    return t
+    return _pace_record_keys([domain], when)
 
 
 def pace_gate_ex(domain, min_gap, max_gap):
     """通用版：可指定「间隔范围（秒）」的同类节流，写回本机真实当前时间。
 
-    用于世界状态（api.warframestat.us）等其它域名：间隔由调用方传入，
-    世界状态同样用 3~5 秒，与 WM 共用同一套「写盘持久 + 时钟回拨保护」逻辑。
-    - min_gap/max_gap：相邻两次访问该域名的最小/最大间隔（随机取值，避免对齐突刺）；
-    - 没访问过（pace_last_access 返回 0）：按完整间隔等待；
-    - 时钟回拨（换新设备 / 未校时）时按完整间隔等待，不异常久等、也不跳过节流。
-    内部 = pace_last_access 查上次 → 算 wait → 必要时 sleep → pace_record 写本次。
+    间隔对【同一目标】生效，目标的定义 = 域名，以及该域名解析到的 IP：
+    同 IP 的不同域名共用一份时间戳（实测 worldstate.wf.wiki / arbi.wf.wiki /
+    todo.wf.wiki 都是 47.108.30.20，本质同一台机器，不能各自计时）。
+    - min_gap/max_gap：相邻两次访问该目标的最小/最大间隔（随机取值，避免对齐突刺）；
+    - 没访问过（取不到上次时刻）：按完整间隔等待；
+    - 时钟回拨（换新设备 / 未校时）时按完整间隔等待，不异常久等、也不跳过节流；
+    - 整段「读→算→sleep→写」在 _PaceGuard 里完成，多线程 / 多进程不会同时挤过。
+    参数：domain —— 主机名（可带端口）；min_gap/max_gap —— 间隔下限 / 上限（秒）。
+    副作用：可能 sleep 最多 max_gap 秒；写 pace.json；首次会做一次 DNS 解析。
     """
     try:
         lo = float(min_gap)
@@ -241,15 +413,20 @@ def pace_gate_ex(domain, min_gap, max_gap):
         lo, hi = 3.0, 5.0
     if hi < lo:
         hi = lo
-    last = pace_last_access(domain)              # 0.0 = 没访问过 / 回拨 → 按完整间隔等
-    gap = random.uniform(lo, hi)
-    elapsed = (time.time() - last) if last > 0 else 0.0
-    if elapsed < 0:                              # 理论上 pace_last_access 已挡回拨，双保险
-        elapsed = 0.0
-    wait = max(0.0, gap - elapsed)
-    if wait > 0:
-        time.sleep(wait)
-    pace_record(domain)                          # sleep 之后取真实当前时间写盘
+    keys = _pace_host_keys(domain)
+    if not keys:
+        time.sleep(random.uniform(lo, hi))       # 空主机名：至少别裸奔，等一个完整间隔
+        return
+    with _PaceGuard():
+        last = _pace_last_of_keys(keys)          # 0.0 = 没访问过 / 回拨 → 按完整间隔等
+        gap = random.uniform(lo, hi)
+        elapsed = (time.time() - last) if last > 0 else 0.0
+        if elapsed < 0:                          # 双保险：回拨时按完整间隔等
+            elapsed = 0.0
+        wait = max(0.0, gap - elapsed)
+        if wait > 0:
+            time.sleep(wait)
+        _pace_record_keys(keys)                  # sleep 之后取真实当前时间写盘
 
 
 def pace_gate(domain):
