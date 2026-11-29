@@ -31,6 +31,7 @@ from ..actions import (
     log_actions,
     reply_actions,
     rest_actions,
+    riven_actions,
 )
 from ..common import gateway_config, time_format
 from . import riven_flow, self_wake_flow
@@ -59,11 +60,12 @@ def _first_image_url(event_data):
 def _is_riven_analyze_command(text, has_image):
     """判定是否紫卡分析意图：明确指令词，或「@机器人 + 发图」且带分析字样。
 
-    参数：text = 剥离 @ 后的文本；has_image = 本条消息是否带图片。
+    参数：text = 剥离 @ 与 dxx 前缀后的文本；has_image = 本条消息是否带图片。
     返回：True/False。
+    副作用：无；明确指令词复用动作层常量，避免两处词表漂移。
     """
     body = (text or "").strip().lower()
-    if body.startswith(("紫卡分析", "紫卡识别", "riven分析", "分析紫卡", "riven analysis")):
+    if riven_actions.riven_actions_is_explicit_command(body):
         return True
     # 带图时「紫卡」「分析」任意出现也算，容忍「帮我分析这张紫卡」
     return bool(has_image and ("紫卡" in body or "分析" in body or "riven" in body))
@@ -926,9 +928,25 @@ class OfficialBot:
         log_actions.life("回复", "入队", key=key, msg_id=msg_id)
 
         def job():
+            # 注意：job 内绝不给外层 ctx 赋值（赋值会让 ctx 变成本函数局部变量，
+            # 没走赋值分支时就会 UnboundLocalError——2026-11-26 全量消息回复全炸的根因）。
+            # 复制改用 _job_ctx：开头无条件赋值，后面只改 _job_ctx。
+            _job_ctx = ctx
             log_actions.flog(f"用户查询开始处理 key={key} msg_id={msg_id} 文本={text!r}")
             log_actions.life("回复", "开始处理", key=key, msg_id=msg_id,
                  tid=threading.current_thread().name)
+            # 队列里还有等待任务时给 ctx 打 backlog 标记：聊天兜底看到就跳过，
+            # 不让闲聊回复堆积成长龙（指令回复不受影响，照常逐条处理）。
+            try:
+                with self._reply_qlock:
+                    _q = self._reply_queues.get(key)
+                    _backlog = _q.qsize() if _q is not None else 0
+                if _backlog:
+                    _job_ctx = dict(ctx or {})
+                    _job_ctx["queue_backlog"] = _backlog
+                    log_actions.flog(f"队列积压 {_backlog} 条，聊天兜底将跳过 key={key}")
+            except Exception:
+                pass
             try:
                 tok = self.token_mgr.get_token()     # 排队久了 token 可能过期，重新取
             except Exception:
@@ -942,7 +960,7 @@ class OfficialBot:
             except Exception:
                 mon = None
             try:
-                self._do_reply(tok, kind, target_id, text, ctx, msg_id)
+                self._do_reply(tok, kind, target_id, text, _job_ctx, msg_id)
             finally:
                 if mon is not None:
                     try:
@@ -1011,6 +1029,9 @@ class OfficialBot:
             return
         c = ctx or {}
         recv_monotonic = float(c.get("recv_monotonic") or time.monotonic())
+        # 聊天模型的回复不附加状态/耗时注记，完全模仿真人聊天。
+        # 初始 False；handler 返回后若识别出 ChatReply 再置 True（见下方赋值）。
+        chat_reply = False
         # 11-20 用户最终方案：主动断线播报已撤销，连接状态改挂在指令回复上。
         # 这里生成状态说明（当前在线多久 / 上次断线空窗），无会话数据时为空串。
         status_note = reply_actions.build_connection_status_note(
@@ -1088,7 +1109,8 @@ class OfficialBot:
                 return
             elapsed, latency_note, lat_src = reply_actions.compute_reply_latency(
                 c, time.monotonic(), time.time())
-            latency_note = with_status(latency_note)   # 重算后重新拼上连接状态说明
+            # 聊天回复（ChatReply）：耗时照算（日志/预算要用），但不拼任何注记。
+            latency_note = ("" if chat_reply else with_status(latency_note))   # 重算后重新拼上连接状态说明
             client_elapsed = elapsed
         trace_tag = ""
         try:
@@ -1098,14 +1120,20 @@ class OfficialBot:
         except Exception:
             trace_tag = ""
         log_actions.flog(f"进入回复分发 kind={kind} target_id={target_id} msg_id={msg_id} 文本={text!r}")
-        # 紫卡分析：群里必须 @机器人 才触发（防别人发图误触），私聊直接发即可。
-        # 走独立 flow，不进普通 handler（普通「紫卡」是查拍卖价的简写，语义不同）。
+        # 紫卡分析走独立 flow，不进普通 handler（普通「紫卡」是查拍卖价的简写，语义不同）。
+        # 触发来源由统一回复模式开关判定：direct=裸发明确指令词、at=@机器人、
+        # prefix=dxx 前缀、私聊直接发；裸发只认明确指令词，防别人发图误触。
         image_url = (ctx or {}).get("image_url")
-        group_scope = (ctx or {}).get("channel") == "group"
-        allowed_riven = (not group_scope) or bool((ctx or {}).get("at_me"))
-        if allowed_riven and _is_riven_analyze_command(text, bool(image_url)):
+        reply_flags = bot_config.reply_mode_flags()
+        prefixed = qq_common.strip_query_prefix(text)
+        has_prefix = prefixed is not None
+        riven_body = prefixed if has_prefix else text
+        riven_source = riven_actions.riven_actions_trigger_source(
+            riven_body, has_prefix, ctx, bool(image_url), reply_flags)
+        if riven_source:
+            log_actions.flog(f"紫卡分析触发 来源={riven_source} 文本={riven_body!r}")
             try:
-                reply = riven_flow.riven_flow_analyze(ctx, text, image_url=image_url)
+                reply = riven_flow.riven_flow_analyze(ctx, riven_body, image_url=image_url)
             except Exception as e:
                 reply = f"⚠️ 紫卡分析出错：{e}"
                 log_actions.flog(f"紫卡分析抛异常: {e}")
@@ -1123,6 +1151,13 @@ class OfficialBot:
             except Exception as e:
                 reply = f"⚠️ 处理出错：{e}"
                 log_actions.flog(f"handler 抛出异常: {e}")
+            # 识别聊天模型的回复（ChatReply 是 str 子类）：发送时不带状态/耗时注记。
+            # chat-client 不在导入路径时按普通回复处理，不影响指令链路。
+            try:
+                import chat_client as _chat_client
+                chat_reply = isinstance(reply, _chat_client.ChatReply)
+            except Exception:
+                chat_reply = False
             stage("handler查询完成")
         if not reply:
             log_actions.flog("handler 返回空（闲聊未带 dxx  前缀 / 白名单外群静默），不回复")
@@ -1399,9 +1434,15 @@ def run_official_bot():
                                  str(qq_common.DEFAULT_CREDIT_FILE))
     allowed = qq_common.load_allowed_groups(groups_file)
     allow_all = bot_config.flag("WM_QQ_ALLOW_ALL_GROUPS")
+    # 本地聊天模型：默认关闭；设 QQCHAT_ENABLED=1 时，仅「已过群白名单/余额且指令未命中」才走桥接
+    chat_fallback = None
+    if os.environ.get("QQCHAT_ENABLED") == "1":
+        import chat_client
+        chat_fallback = chat_client.make_chat_fallback()
     base_handler = qq_common.make_handler(allowed, allow_all=allow_all,
                                          groups_file=groups_file,
-                                         credit_file=credit_file)
+                                         credit_file=credit_file,
+                                         chat_fallback=chat_fallback)
     # 全量群消息下任意一条消息都能作为「监控内容被动捎带」的窗口，
     # 不必非等有人发查询指令（白名单外依然严格静默）。
     handler = qq_common.make_monitor_aware_handler(base_handler)

@@ -22,6 +22,7 @@ import worldstate
 import ws_monitor
 import drops
 import weekly
+import config as bot_config
 
 HERE = Path(__file__).resolve().parent
 # 群白名单文件：每行一个群号 / 群 OpenID（# 开头为注释，行内 # 后为备注）。
@@ -196,7 +197,7 @@ def build_full_help():
         "      阵营：对G / 对C / 对I\n"
         "      多个简写=全都要有；价格只按全命中统计\n"
         "      没有全命中时只回筛选摘要，不拿部分命中冒充完整价\n"
-        "  紫卡分析           @机器人发紫卡截图（或按行发词条文字），出词条评级+评分+价格参考\n"
+        "  紫卡分析           裸发或 @机器人 发紫卡截图（或按行发词条文字），出词条评级+评分+价格参考\n"
         "  翻译 <名称>       中↔英名称互译（例：翻译 螺钉步枪）\n"
         "  翻译 同步         联网拉一次全量中英词库，之后查询不再联网\n"
         "  /报错 WM|ZK <名>  数据有误时强制重查（例：/报错 WM Boltor Prime）\n"
@@ -600,6 +601,43 @@ def is_wm_command(text):
     return head is not None
 
 
+def resolve_command_text(body, at_me, flags=None):
+    """按三种回复模式开关，把一条消息正文解析成要执行的指令文本。
+
+    参数：
+      body —— 已剥掉 @ 标记与「图 / 文字」样式前缀的消息正文；
+      at_me —— 这条消息是否 @ 了机器人（bool）；
+      flags —— 回复模式开关字典（config.reply_mode_flags）；None 时现读。
+    返回：要执行的指令文本；不触发返回 None（聊天兜底由调用方处理）。
+    副作用：flags 为 None 时读配置；不写文件、不改状态。
+
+    判定顺序：带 dxx 前缀（prefix 开）→ @机器人（at 开）→ 裸指令（direct 开）。
+    私聊 / C2C 一对一本就免前缀，只要 direct 开就允许裸指令。
+    裸「帮助 / 菜单」仍始终免前缀（BARELESS_HELP_WORDS），这是既有约定。
+    """
+    flags = flags if flags is not None else bot_config.reply_mode_flags()
+    text = (body or "").strip()
+    if not text:
+        return None
+    if flags.get("prefix"):
+        q = strip_query_prefix(text)
+        if q is not None:
+            return q
+    else:
+        # prefix 关闭时，带 dxx 前缀的消息直接静默，不再当裸指令接住。
+        if strip_query_prefix(text) is not None:
+            return None
+    bare = text.lstrip("/").strip().lower()
+    if bare in BARELESS_HELP_WORDS:
+        return bare
+    if at_me and flags.get("at"):
+        return text or None
+    if flags.get("direct"):
+        # 保留前导斜杠：/查询、/报错 只在 SLASH_TRIGGERS 里，剥掉斜杠会认不出来。
+        return text or None
+    return None
+
+
 def strip_query_prefix(text):
     """若以 QUERY_PREFIX（默认 dxx ，大小写不敏感，可选前导斜杠）开头，剥掉前缀
     返回剩余文本；否则返回 None（表示这不是带前缀的显式查询）。
@@ -759,7 +797,7 @@ def group_credit_allows(credit_map, group_id):
 
 
 def make_handler(allowed_groups=None, allow_all=False, groups_file=None,
-                 credit_file=None):
+                 credit_file=None, chat_fallback=None):
     """
     返回一个 handler(text, ctx) -> str|None，供两种传输层共用。
 
@@ -774,6 +812,8 @@ def make_handler(allowed_groups=None, allow_all=False, groups_file=None,
       同样带 mtime+size 热加载缓存，充值后即时生效，无需重启。
     私聊（channel != "group"）不受群白名单限制（一对一，无刷屏风险）。
 
+    - chat_fallback: callable(text, ctx) -> str|None，可选。仅在「白名单/余额已通过、
+      但没命中任何指令」时调用；白名单外、余额不足、空消息一律不调用，避免绕过群管控。
     ctx 字段约定（两种传输层归一化后传入）：
       - channel / message_type："group" | "private" | "c2c"
       - group_id：群号（OneBot，整数）或群 OpenID（官方，字符串）
@@ -827,33 +867,13 @@ def make_handler(allowed_groups=None, allow_all=False, groups_file=None,
         at_me = bool(ctx.get("at_me")) or mentioned_me(at_marks, sid, bot_name)
         # 「图 xxx」/「文字 xxx」前缀：强制出图 / 强制只发文字（默认一律出图）
         body, force_img, force_txt = split_style_prefix(body)
-        # —— 所有「交互指令」必须带 dxx  前缀，防群聊闲聊误触发 ——
-        # 例外：机器人主动推送（send_active）是机器人外发，不是用户指令，不受影响。
-        # 因此 WM 查价 / 世界状态查询 / 监控开关 / 帮助 / 自检 全部收进前缀；
-        # 只有「主推信息」（机器人主动推出来的监控）不受限。
-        q = strip_query_prefix(body)
+        # —— 回复模式开关（config.reply_mode_flags）决定哪些消息算指令 ——
+        # direct=裸发指令、at=@机器人、prefix=dxx 前缀；三种独立按需开启。
+        # 机器人主动推送（send_active）是外发、不是用户指令，不受这组开关影响。
+        # 一条都没命中：普通闲聊静默；接了聊天模型时交给 fallback。
+        q = resolve_command_text(body, at_me)
         if q is None:
-            # 例外 1：裸「帮助 / help / 菜单 / 指令…」不要求前缀，发这两个字就直接出菜单
-            bare = (body or "").strip().lstrip("/").strip().lower()
-            if bare in BARELESS_HELP_WORDS:
-                q = bare
-            elif at_me:
-                # 例外 2：@ 了机器人 —— 这句话本来就是对着我说的，允许不带 dxx
-                # （@ 本身已是明确意图，群里闲聊不会误触；仍要求是完整指令才会回）
-                q = (body or "").strip().lstrip("/").strip()
-                if not q:
-                    return None
-            elif str(channel or "").lower() in ("private", "c2c"):
-                # 例外 3：私聊（单聊 / C2C）是一对一对话，不存在「群里闲聊误触」，
-                # 本来就该免前缀。否则用户按直觉发「监控 警报」会被静默 ——
-                # 看起来就是「既没回复、监控也没开」，完全不像在跟机器人说话。
-                # 仍需是完整指令：解析不出来的内容在下面照旧静默（不猜、不提示）。
-                q = (body or "").strip().lstrip("/").strip()
-                if not q:
-                    return None
-            else:
-                # 没带前缀：普通闲聊，静默不回复（监控 / 主动推送照常工作）
-                return None
+            return chat_fallback(text, ctx) if chat_fallback else None
         # 排障：发「自检」回原有诊断内容 + 三层链路说明，走「图片 + 自定义 MK」
         if is_diagnostic(q):
             return build_selfcheck_reply(force_text=force_txt)
@@ -877,8 +897,9 @@ def make_handler(allowed_groups=None, allow_all=False, groups_file=None,
         # WM 查询（wm / zk / 紫卡 / 翻译）：带前缀才触发
         if not is_wm_command(q):
             # 完整指令才算数：一条都没精确命中就当闲聊，静默（不猜、不提示）。
-            # 宁可「发了不认识的指令没反应」，也不要因为模糊匹配去回应聊天内容。
-            return None
+            # 宁可「发了不认识的指令没反应」，也不要因为模糊匹配去回应聊天内容；
+            # 只有显式接入的 chat_fallback 可以接手，白名单/余额判定在此之前已过。
+            return chat_fallback(text, ctx) if chat_fallback else None
         cmd = wm.parse_command(q)
         if not cmd:
             return finalize(wm.format_reply({"served": "help"}), ctx,

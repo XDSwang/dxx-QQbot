@@ -94,6 +94,30 @@ def flag(name, default=False):
     return default
 
 
+# ---- 统一回复模式开关（四种模式，默认值写死在这里，按需在 data/config.txt 覆盖）----
+# direct：群里裸发完整指令就回；at：@机器人 + 指令才回；
+# prefix：带 dxx 前缀才回；source：回复末尾 / 卡片 / Markdown 带接口来源网址。
+REPLY_MODE_FLAG_KEYS = {
+    "direct": ("WM_REPLY_DIRECT", True),
+    "at": ("WM_REPLY_AT", True),
+    "prefix": ("WM_REPLY_PREFIX", False),
+    "source": ("WM_REPLY_SOURCE", False),
+}
+
+
+def reply_mode_flags():
+    """读取四种回复模式开关（env > data/config.txt > REPLY_MODE_FLAG_KEYS 里的默认值）。
+
+    参数：无。
+    返回：{"direct": bool, "at": bool, "prefix": bool, "source": bool}；
+          direct = 裸发指令可回、at = @机器人可回、prefix = dxx 前缀可回、
+          source = 回复带接口来源网址。
+    副作用：读配置（不写盘）；默认 direct / at 开，prefix / source 关。
+    """
+    return {name: flag(key, default)
+            for name, (key, default) in REPLY_MODE_FLAG_KEYS.items()}
+
+
 def echo(msg):
     """收发调试输出：把「收到什么 / 回了什么」打到控制台（stderr，立即 flush）。
 

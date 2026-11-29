@@ -590,11 +590,14 @@ def split_reply(reply, tail=None):
             else str(getattr(reply, "tail", "") or "")).strip()
 
     source = ""
-    for ln in lines:
-        m = _SRC_RE.search(ln)
-        if m:
-            source = m.group(1).rstrip("·,，;；)） ")
-            break
+    # 接口来源按 WM_REPLY_SOURCE 开关决定（默认关）：关时直接不提取，
+    # native 的来源链接与 template 的 link 变量都随之消失，正文里的来源行照旧剔除。
+    if bot_config.flag("WM_REPLY_SOURCE", False):
+        for ln in lines:
+            m = _SRC_RE.search(ln)
+            if m:
+                source = m.group(1).rstrip("·,，;；)） ")
+                break
 
     in_body = [ln for ln in lines if _WHISPER_RE.match(ln)]
     if not tail and in_body:
@@ -693,7 +696,8 @@ def build_template(title, body, whisper, source="", image=""):
         "desc": desc,
         "content": content,
         "link_introduction": _esc(_host(source)) if source else "星际战甲",
-        "link": source or "https://warframe.market",
+        # 来源关闭时不填默认网址，避免模板消息仍露出接口来源。
+        "link": source,
     }
     return [{"key": k, "values": [values[k]]} for k in TEMPLATE_KEYS]
 

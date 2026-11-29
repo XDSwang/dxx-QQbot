@@ -60,11 +60,13 @@ def riven_actions_parse_text(raw_text):
     # 卡面第一行通常是「武器名 + 紫卡前缀后缀」，如「斯特朗 Crita-hexacan」。
     weapon = None
     # 词条按「结构」判定，不依赖词库：符号(+/-/x/×，可省) + 数字 + 分隔符
-    # (% / 单位 m·米·秒 / OCR 噪声 √· / 空白) + 中文词条名。只要结构对就算一条，
-    # 词条名认不认得出（slug 是否为 None）都不影响——新词条会越来越多，不能靠
-    # 词库决定一条词条是否存在。分隔符用贪婪匹配，把「米/秒」这类中文单位也吞掉。
+    # (% / 单位 m·米·秒 / OCR 噪声 √· / 空白 / 1~2 位 OCR 杂数字) + 中文词条名。
+    # 只要结构对就算一条，词条名认不认得出（slug 是否为 None）都不影响——新词条
+    # 会越来越多，不能靠词库决定一条词条是否存在。分隔符用贪婪匹配，把「米/秒」
+    # 这类中文单位也吞掉；末段 1~2 位数字专门容忍截图 OCR 把「+82.1%4电击伤害」
+    # 读多一位，否则整条被丢弃、外部评级接口只收到 2 条词条会拒评。
     stat_re = re.compile(
-        r"^([+\-x×]?\s*[\d.]+)\s*(?:%|m|M|米|秒|√|·|×|x|[.\s])*([\u4e00-\u9fff][^\n]*)$")
+        r"^([+\-x×]?\s*[\d.]+)\s*(?:%|m|M|米|秒|√|·|×|x|[.\s]|\d{1,2})*([\u4e00-\u9fff][^\n]*)$")
     stats = []
     for ln in lines:
         m = stat_re.match(ln)
@@ -226,3 +228,62 @@ def riven_actions_match_price(parsed, auctions, weapon_slug=None):
         "matched": len(compat), "prices": compat[:10], "weapon_count": weapon_count,
         "full": full, "partial": partial,
     }
+
+
+# 明确指令词：裸发时只认这些开头，防止别人发图带「紫卡」字样误触分析。
+RIVEN_EXPLICIT_WORDS = ("紫卡分析", "紫卡识别", "riven分析", "分析紫卡", "riven analysis")
+
+
+def riven_actions_is_explicit_command(text):
+    """作用：判定文本是否以明确的紫卡分析指令词开头（不做模糊匹配）。
+
+    参数：text = 用户消息正文（@ 标记与 dxx 前缀已剥掉）。
+    返回：True/False；大小写不敏感，只认 RIVEN_EXPLICIT_WORDS 里的开头。
+    副作用：无；不读配置、不写文件、不发网络请求。
+    """
+    return (text or "").strip().lower().startswith(RIVEN_EXPLICIT_WORDS)
+
+
+def riven_actions_trigger_source(body, has_prefix, ctx, has_image, flags):
+    """作用：按统一回复模式开关判定一条消息能否触发紫卡分析，并给出触发来源。
+
+    参数：
+      body = 消息正文（@ 标记与 dxx 前缀已剥掉）；
+      has_prefix = 原消息是否带 dxx 前缀（bool，由调用方剥前缀时给出）；
+      ctx = 事件上下文字典，读 channel（group / private / c2c）与 at_me；
+      has_image = 本条消息是否带图片（bool）；
+      flags = config.reply_mode_flags() 的返回值（键 direct / at / prefix）。
+    返回：触发来源字符串（private / prefix / at / direct）；不触发返回空串。
+    副作用：读传入的字典，不读配置、不写文件、不发网络请求。
+
+    判定顺序：私聊 → dxx 前缀 → @机器人 → 裸指令。裸发只认明确指令词；
+    @机器人 与私聊沿用「明确指令词 或 带图且含紫卡/分析/riven」的宽容规则。
+    prefix 关闭时带 dxx 前缀的消息与其它指令一致直接静默。
+    """
+    text = (body or "").strip()
+    if not text:
+        return ""
+    if has_prefix and not flags.get("prefix"):
+        return ""
+    if has_prefix and flags.get("prefix"):
+        return "prefix" if _riven_intent(text, has_image) else ""
+    if str((ctx or {}).get("channel") or "") != "group":
+        return "private" if _riven_intent(text, has_image) else ""
+    if (ctx or {}).get("at_me") and flags.get("at"):
+        return "at" if _riven_intent(text, has_image) else ""
+    if flags.get("direct") and riven_actions_is_explicit_command(text):
+        return "direct"
+    return ""
+
+
+def _riven_intent(text, has_image):
+    """作用：判定宽容模式的紫卡分析意图（明确指令词，或带图且含分析字样）。
+
+    参数：text = 已剥 @ 与前缀的消息正文；has_image = 本条消息是否带图片。
+    返回：True/False。
+    副作用：无。
+    """
+    body = (text or "").strip().lower()
+    if riven_actions_is_explicit_command(body):
+        return True
+    return bool(has_image and ("紫卡" in body or "分析" in body or "riven" in body))

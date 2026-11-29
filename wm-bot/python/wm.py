@@ -1749,11 +1749,13 @@ def _body_lines(result, entry):
     ts = entry.get("ts", 0)
     mins = max(0, int((time.time() * 1000 - ts) / 60000)) if ts else 0
     hm = f"{mins // 60}小时{mins % 60}分" if mins >= 60 else f"{mins}分钟"
-    src = entry.get("source", "")
-    if not src:
-        src = "https://warframe.market"   # 旧缓存没有来源字段时才兜底
-    # 非 http 的 source（如 mock 本地测试数据）如实显示，绝不伪装成真实网址
-    lines.append(f"🕒 数据更新于 {entry.get('lastUpdated', '')}（距今约 {hm}）· 来源：{src}")
+    stamp = f"🕒 数据更新于 {entry.get('lastUpdated', '')}（距今约 {hm}）"
+    # 接口来源按 WM_REPLY_SOURCE 开关决定（默认关：群里不暴露我们用的接口网址）。
+    # 开启时非 http 的 source（如 mock 测试数据）如实显示，绝不伪装成真实网址。
+    if bot_config.flag("WM_REPLY_SOURCE", False):
+        src = entry.get("source", "") or "https://warframe.market"
+        stamp += f" · 来源：{src}"
+    lines.append(stamp)
     return lines
 
 
