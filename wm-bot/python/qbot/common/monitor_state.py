@@ -92,6 +92,14 @@ WS_UPDATE_WAIT_SECONDS = _num("WS_UPDATE_WAIT_SECONDS", 60)    # 到期未换新
 
 WS_UPDATE_WAIT_MAX = int(_num("WS_UPDATE_WAIT_MAX", 30))       # 单栏目最多催更次数（防数据源故障时无限拉）
 
+# 判「整批过期」的容差：到点后给数据源留几秒换新，避免刚到点就催、催到的是同一批。
+WS_UPDATE_GRACE = _num("WS_UPDATE_GRACE", 30)
+
+# 结构性没有结束时间的栏目（入侵只有进度、新闻只有正文，实测数据源不给他们任何时间字段）。
+# 这类栏目没有「到点」概念，靠内容变化推送；订阅了它们时按这个周期醒来查一次内容，
+# 默认 5 分钟（远大于同域名 3~5 秒节流，不会打接口）。
+WS_NO_EXPIRY_POLL_SECONDS = _num("WS_NO_EXPIRY_POLL_SECONDS", 300)
+
 _overdue_since = {}   # 栏目键 -> 首次发现「已过期但缓存没换新」的时刻
 
 _overdue_tries = {}   # 栏目键 -> 已主动催更次数（换新后清零）

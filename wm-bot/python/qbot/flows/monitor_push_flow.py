@@ -141,11 +141,31 @@ def _push_priority(ch, tid, key, state, prio, now):
     store._save_seen_priority()             # 基线变了就落盘，重启后不再把现状当「新增」重推
     return result
 
+# 结构性没有结束时间的栏目：数据源不给任何时间字段，没有「到点」概念，
+# 只能靠内容变化推送，订阅它们时按 WS_NO_EXPIRY_POLL_SECONDS 周期醒来查内容。
+_NO_EXPIRY_TYPES = ("invasions", "news")
+
+
+def _is_overdue(exps, now):
+    """判「该栏目整批都过了结束时刻」——即到点却还没换新。
+
+    用 max 而不是「任一过期」：列表型栏目天然残留已过期条目（手机上实测
+    裂缝 26 条里有 1 条已过期、钢铁 11 条里有 1 条已过期），按「任一条过期」
+    判会让线程每分钟白拉一次全量、连拉 30 分钟，纯误报。
+    数据源真换新后整批结束时刻会整体前移，只有「最后一条也过了」才是没换新。
+    参数：exps —— 该栏目所有结束时刻（epoch 秒）列表；now —— 当前时间。
+    返回：True = 整批已过期且超过容差，需要催更。
+    副作用：无。
+    """
+    if not exps:
+        return False          # 没有结束时间（入侵 / 新闻 / 空列表）：不存在「到点」
+    return max(exps) <= now - float(getattr(st, "WS_UPDATE_GRACE", 30))
+
+
 def _overdue_types(state):
     """找出「已过换新时刻、缓存里却还留着旧条目」的栏目键。
 
-    这就是「到点了但数据源还没换新」的判据：真换新后旧条目会从数据里消失，
-    该栏目就不会再有 expiry <= 现在的条目。
+    判据见 _is_overdue：该栏目最后一条的结束时刻也已过去。
     参数：state —— 全量世界状态 dict。
     返回：栏目键集合（空集 = 该换新的都换新了）。
     副作用：无（只读 state 与内存订阅表）。
@@ -169,7 +189,7 @@ def _overdue_types(state):
                 exps = text._expiries_from(state.get(sk))
             except Exception:
                 continue
-            if any(e <= now for e in exps):
+            if _is_overdue(exps, now):
                 out.add(t)
     return out
 
@@ -239,9 +259,11 @@ def _compute_wake_seconds():
     """下次唤醒前 sleep 的秒数。
 
     常规：取所有监控条目里最早的到期时间距现在。
-    到期必达：某栏目已过换新时刻但数据还没换新时，返回 WS_UPDATE_WAIT_SECONDS
-    （默认 60 秒），让线程每分钟醒一次去催更（不再按 0 秒空转）；
-    该栏目催更次数到上限后不再靠它叫醒，交给下一次自然刷新。
+    到期必达：某栏目整批已过结束时刻但数据还没换新时，返回
+    WS_UPDATE_WAIT_SECONDS（默认 60 秒），让线程每分钟醒一次去催更；
+    该栏目催更次数到上限后不再靠它叫醒（不在这里死循环）。
+    无到期栏目（入侵 / 新闻）：数据源不给时间字段，按 WS_NO_EXPIRY_POLL_SECONDS
+    （默认 5 分钟）醒一次看内容有没有变。
     参数：无。
     返回：秒数；算不出（无数据 / 异常）返回 None → 调用方退化回原节拍。
     副作用：无（只读缓存与内存状态）。
@@ -252,21 +274,29 @@ def _compute_wake_seconds():
             return None
         now = time.time()
         soonest = None
+        poll_floor = None                # 无到期栏目的固定复查周期
         for key in query._monitored_sessions():
             types = query.effective_types(key, st._monitors.get(key))
             for t in types:
+                if t in _NO_EXPIRY_TYPES:
+                    poll_floor = float(st.WS_NO_EXPIRY_POLL_SECONDS)
                 sk = st._STATE_EXPIRY_KEYS.get(t)
                 if not sk:
                     continue
-                for e in text._expiries_from(state.get(sk)):
+                exps = text._expiries_from(state.get(sk))
+                if _is_overdue(exps, now):
+                    if st._overdue_tries.get(t, 0) < st.WS_UPDATE_WAIT_MAX:
+                        return st.WS_UPDATE_WAIT_SECONDS   # 到期没换新：每分钟催一次
+                    continue                    # 已放弃催更：别靠它每分钟叫醒
+                for e in exps:
                     if e <= now:
-                        if st._overdue_tries.get(t, 0) < st.WS_UPDATE_WAIT_MAX:
-                            return st.WS_UPDATE_WAIT_SECONDS   # 到期没换新：每分钟催一次
-                        continue                    # 已放弃催更：别靠它每分钟叫醒
+                        continue                # 同批里的残留旧条目，不算唤醒点
                     if soonest is None or e < soonest:
                         soonest = e
         if soonest is None:
-            return None
+            return poll_floor               # 无可算到期：有固定周期就按它，否则退化原节拍
+        if poll_floor is not None and soonest > now + poll_floor:
+            soonest = now + poll_floor      # 无到期栏目兜底：周期内至少醒一次
         return max(0.0, soonest - now)
     except Exception as e:
         mlog._flog("计算到期唤醒失败（退化原节拍）: %s" % e)

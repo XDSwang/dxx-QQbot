@@ -159,23 +159,63 @@ def stable_sig(text):
     """
     return _sig(st._DURATION.sub("<T>", text or ""))
 
+# 各数据源表示「本条结束时刻」的字段名（大小写不敏感）。只收结束类：
+# start / activation 是开始时刻，拿它当到期会提前误催，不能进来。
+_EXPIRY_FIELD_NAMES = ("expiry", "expires", "expire", "end", "ends",
+                       "endtime", "expireat", "until")
+# 合法时间戳下限（2001-09-09）：挡住 progress=30、count=1 这类小数字被当时间。
+_MIN_EPOCH = 1e9
+
+
+def _expiry_of(mapping):
+    """从一条记录里取「结束时刻」（epoch 秒）。
+
+    参数：mapping —— 单条记录 dict。
+    返回：float 时刻；该记录没有任何结束类字段、或字段不是时间戳（字符串 /
+          小数字）时返回 None。
+    副作用：无。
+    """
+    for k, v in mapping.items():
+        if not isinstance(k, str) or k.lower() not in _EXPIRY_FIELD_NAMES:
+            continue
+        if isinstance(v, bool):          # bool 是 int 子类，先挡掉
+            continue
+        if isinstance(v, (int, float)) and float(v) >= _MIN_EPOCH:
+            return float(v)
+    return None
+
+
 def _expiries_from(value):
-    """从 state 里某个栏目的原始值中抽所有 expiry（绝对秒）。结构多样，统一兜底。"""
+    """从 state 里某个栏目的原始值中抽所有「结束时刻」（epoch 秒）。
+
+    结构多样（单 dict / dict 套 dict / dict 套 list / list of dict），统一兜底；
+    字段名兼容 expiry / expires / end / until 等（见 _EXPIRY_FIELD_NAMES），
+    所以「只有结束日期、没有 expiry 字段」的栏目也能判到期。
+    参数：value —— state 里该栏目的原始值。
+    返回：时刻列表（可能为空 = 该栏目确实没有任何结束时间，如入侵 / 新闻）。
+    副作用：无。
+    """
     out = []
     if isinstance(value, dict):
-        e = value.get("expiry")
-        if isinstance(e, (int, float)) and e > 0:
-            out.append(float(e))
+        e = _expiry_of(value)
+        if e:
+            out.append(e)
         for v in value.values():
             if isinstance(v, dict):
-                e2 = v.get("expiry")
-                if isinstance(e2, (int, float)) and e2 > 0:
-                    out.append(float(e2))
+                e2 = _expiry_of(v)
+                if e2:
+                    out.append(e2)
+            elif isinstance(v, list):
+                for it in v:
+                    if isinstance(it, dict):
+                        e3 = _expiry_of(it)
+                        if e3:
+                            out.append(e3)
     elif isinstance(value, list):
         for it in value:
             if isinstance(it, dict):
-                e = it.get("expiry")
-                if isinstance(e, (int, float)) and e > 0:
-                    out.append(float(e))
+                e = _expiry_of(it)
+                if e:
+                    out.append(e)
     return out
 
