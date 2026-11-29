@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""聊天桥接客户端：把本地未识别的消息交给电脑侧的 qq-memory 桥接服务。
+"""聊天桥接客户端：把本地未识别的消息交给电脑侧的 user-memory 桥接服务。
 
 零第三方依赖，Python 3.8+（桌面 / Termux 通用）。
 设计原则：原有指令全部先走 base_handler，只有它静默时才尝试聊天；
@@ -15,6 +15,7 @@ import json
 import os
 import socket
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -27,7 +28,7 @@ STATE_HIT = 1
 STATE_MISS = 2
 
 # 探查到的桥接服务必须自报这个名字，避免连到别人家的 8090
-BRIDGE_SERVICE = "qq-memory-bridge"
+BRIDGE_SERVICE = "user-memory-bridge"
 
 DEFAULT_SETTINGS = {
     "base": "",                 # 电脑侧桥接地址，如 http://192.168.1.100:8090；空则自动探查
@@ -83,19 +84,22 @@ def read_settings():
     return cfg
 
 
-def build_request(settings, qq, text):
+def build_request(settings, qq, text, allow_skip=False):
     """作用：构造发往桥接服务 /chat 的 POST 请求。
 
     参数：
       settings: dict，read_settings 的结果。
       qq: str，发送者 QQ 号。
       text: str，本轮消息正文。
+      allow_skip: bool，True 时桥接启用接话判断，模型对不值得回应的消息
+                  返回 skipped=true（群聊免 @ 场景用）；False 时每条必回。
 
     返回值：urllib.request.Request，可直接交给 urlopen。
 
     副作用：无。不在这里发请求，也不拼本机路径。
     """
-    body = json.dumps({"qq": qq, "text": text}, ensure_ascii=False).encode("utf-8")
+    body = json.dumps({"qq": qq, "text": text, "allow_skip": bool(allow_skip)},
+                      ensure_ascii=False).encode("utf-8")
     return urllib.request.Request(
         settings["base"].rstrip("/") + "/chat",
         data=body,
@@ -124,6 +128,9 @@ def fetch_reply(req, timeout):
         return "", STATE_MISS
     if not data.get("ok"):
         bot_config.echo("[chat] 桥接返回错误：%s" % data.get("error", "unknown"))
+        return "", STATE_MISS
+    # 桥接接话判断（allow_skip=true 时）：skipped=true 表示模型认为不该接话。
+    if data.get("skipped"):
         return "", STATE_MISS
     return str(data.get("reply") or "").strip(), STATE_HIT
 
@@ -381,6 +388,22 @@ def check_cooldown(qq, settings):
     return STATE_HIT
 
 
+class ChatReply(str):
+    """标记类型：来自聊天模型的回复。
+
+    作用：继承 str 保有全部字符串行为，仅供发送端 isinstance 识别；
+    发送端识别到就不附加「连接状态 / 响应时间」注记，让聊天回复
+    只有模型正文，完全模仿真人发言。
+
+    参数：无（构造参数与 str 一致，传回复正文）。
+
+    返回值：str 子类实例，可当普通字符串使用。
+
+    副作用：无。
+    """
+    pass
+
+
 def make_chat_fallback(settings=None):
     """作用：生成可注入 qq_common.make_handler 的聊天兜底函数。
 
@@ -392,11 +415,18 @@ def make_chat_fallback(settings=None):
     副作用：无（闭包只在被调用时发网络请求）。调用方须保证已通过群白名单与余额判定。
     """
     cfg = settings or read_settings()
+    # 全局聊天互斥锁：同一时刻整个 bot 只生成一条聊天回复（单线），
+    # 别的聊天请求撞锁直接跳过，不排队不堆积；指令回复不走这里不受影响。
+    busy_lock = threading.Lock()
 
     def fallback(text, ctx=None):
+        info = ctx or {}
+        # 队列里还有等待处理的任务（官方流 job 打的标记）：跳过，保持单线不堆积。
+        if info.get("queue_backlog"):
+            return None
         if check_chat_scope(ctx, cfg) != STATE_HIT:
             return None
-        qq = str((ctx or {}).get("user_id") or "").strip()
+        qq = str(info.get("user_id") or "").strip()
         if not qq:
             return None
         if check_cooldown(qq, cfg) != STATE_HIT:
@@ -404,10 +434,20 @@ def make_chat_fallback(settings=None):
         base = resolve_base(cfg)
         if not base:
             return None
-        request_cfg = dict(cfg)
-        request_cfg["base"] = base
-        reply, state = fetch_reply(build_request(request_cfg, qq, text), cfg["timeout"])
-        return reply if state == STATE_HIT and reply else None
+        if not busy_lock.acquire(blocking=False):
+            return None
+        try:
+            request_cfg = dict(cfg)
+            request_cfg["base"] = base
+            # 接话判断只给群聊免 @ 消息开：私聊、@ 机器人是明确对话，每条必回。
+            is_group = info.get("channel") == "group" or info.get("message_type") == "group"
+            allow_skip = is_group and not info.get("at_me")
+            reply, state = fetch_reply(
+                build_request(request_cfg, qq, text, allow_skip=allow_skip), cfg["timeout"])
+        finally:
+            busy_lock.release()
+        # 用 ChatReply 包一层：发送端据此跳过状态/耗时注记，只发模型正文。
+        return ChatReply(reply) if state == STATE_HIT and reply else None
 
     return fallback
 
@@ -446,8 +486,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="chat_client.py", description="聊天桥接自检")
     parser.add_argument("--base", default=None, help="桥接地址，默认读 QQCHAT_BASE；留空则自动探查")
     parser.add_argument("--token", default=None, help="访问口令，默认读 QQCHAT_TOKEN")
-    parser.add_argument("--qq", required=True, help="测试用 QQ 号")
-    parser.add_argument("--text", required=True, help="测试消息")
+    parser.add_argument("--qq", default=None, help="测试用 QQ 号（发消息时必填）")
+    parser.add_argument("--text", default=None, help="测试消息（发消息时必填）")
     parser.add_argument("--timeout", type=float, default=None, help="读超时秒数")
     parser.add_argument("--show-base", action="store_true", help="只打印解析到的桥接地址并退出")
     args = parser.parse_args(argv)
@@ -465,6 +505,9 @@ def main(argv=None):
         return 0 if base else 1
     if not base:
         print("未找到桥接服务，请确认电脑侧已启动或手动指定 --base。", file=sys.stderr)
+        return 1
+    if not args.qq or not args.text:
+        print("发消息自检需要同时提供 --qq 和 --text。", file=sys.stderr)
         return 1
     settings["base"] = base
     reply, state = fetch_reply(build_request(settings, args.qq, args.text), settings["timeout"])

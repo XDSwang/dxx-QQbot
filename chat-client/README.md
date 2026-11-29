@@ -9,7 +9,7 @@
 - `chat_client.py` 提供 `make_chat_fallback()`，注入机器人的统一 handler：先过白名单和余额，再让原指令优先，然后判断私聊或 @机器人，最后做 2 秒冷却。
 - 只有全部通过才发一次 `POST /chat`，带口令；白名单外、命中指令、刷屏消息都不会触发。
 - `QQCHAT_ENABLED` 不为 `1` 就完全不接入，机器人原有行为一点不变——可以随时关。
-- `QQCHAT_BASE` 留空时自动探查电脑：扫本机私网 `/24` 的桥接端口，只认 `/health` 自报 `service=qq-memory-bridge` 的主机；结果缓存 5 分钟，IP 变了自动重扫。
+- `QQCHAT_BASE` 留空时自动探查电脑：扫本机私网 `/24` 的桥接端口，只认 `/health` 自报 `service=user-memory-bridge` 的主机；结果缓存 5 分钟，IP 变了自动重扫。
 
 ## 接入步骤
 
