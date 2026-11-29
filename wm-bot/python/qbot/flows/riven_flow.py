@@ -1,7 +1,7 @@
 """紫卡分析组合层（编排）。
 
-调度顺序：图片下载→OCR（优先 ocr-pkg 包、失败回退内嵌，或直接用文本）→解析→评分→拍卖累积池（合并新批次）→分级比价→组回复。
-动作在 riven_actions，公共能力在 riven_common，OCR 双引擎适配在 ocr_engine_flow；本层只调度不重新实现。
+调度顺序：图片下载→OCR（固定用 ocr-pkg 包，或直接用文本）→解析→评分→拍卖累积池（合并新批次）→分级比价→组回复。
+动作在 riven_actions，公共能力在 riven_common，OCR 包封装在 ocr_engine_flow；本层只调度不重新实现。
 """
 
 import wm
@@ -15,11 +15,11 @@ from . import ocr_engine_flow
 def _ocr_image_to_text(img_path):
     """作用：把本地图片用纯 onnx OCR 识别成按行拼接的文本，供 riven_actions_parse_text 解析。
 
-    调度：PIL 打开图片 → ocr_engine_flow_run 识别（优先 ocr-pkg 包、失败回退内嵌，
+    调度：PIL 打开图片 → ocr_engine_flow_run 识别（固定用 ocr-pkg 包，
     返回按阅读顺序的行 dict）→ 取每行 text 用换行拼成整段文本；本函数只做胶水，不重新实现 OCR 算法。
     参数：img_path = 本地图片路径（Path/str）。
     返回：识别文本字符串；OCR 失败抛异常，由上层 riven_flow_analyze 兜底成提示串。
-    副作用：首次调用会加载 det/rec 模型到内存（引擎内部会话缓存复用）。
+    副作用：首次调用会加载 det/rec 模型到内存（包内会话缓存复用）。
     """
     with Image.open(img_path) as img:
         lines = ocr_engine_flow.ocr_engine_flow_run(img)
