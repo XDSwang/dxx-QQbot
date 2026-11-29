@@ -1156,6 +1156,30 @@ def refresh_once():
     return queue
 
 
+def refresh_now(min_age=5.0):
+    """外部线程（监控推送）要求「现在就把数据拉新」——到点必达用。
+
+    与主任务共用同一把锁：主任务正在拉时直接返回 False，不并发发重复请求；
+    拿到锁后再双检一次缓存，等锁期间被人刷过也直接返回。
+    参数：min_age —— 缓存比这更新就不拉（秒，默认 5，略大于同域名节流下限）。
+    返回：True = 本次真的发起了全量拉取；False = 缓存已够新 / 别人正在拉。
+    副作用：可能发一次全量请求并写缓存、重排队列；失败时抛出（调用方决定是否重试）。
+    """
+    c = get_cache()
+    if c.get("data") and time.time() - float(c.get("fetched_at") or 0) < float(min_age):
+        return False
+    if not _task_lock.acquire(blocking=False):
+        return False                  # 主任务正在拉：等它写完缓存即可，不重复请求
+    try:
+        c = get_cache()
+        if c.get("data") and time.time() - float(c.get("fetched_at") or 0) < float(min_age):
+            return False              # 双检：等锁期间已经有人刷过
+        refresh_once()
+        return True
+    finally:
+        _task_lock.release()
+
+
 # ----------------------------- 任务合并 / 单飞队列 -----------------------------
 def _cache_gen():
     """缓存版本号 = 抓取时刻。一次全量请求写回缓存后版本号就会变。"""

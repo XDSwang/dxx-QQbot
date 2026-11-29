@@ -87,6 +87,15 @@ WS_SETTLE_INTERVAL = _num("WS_SETTLE_INTERVAL", 30)     # 条目数未稳时复�
 
 WS_SETTLE_MAX_RETRIES = int(_num("WS_SETTLE_MAX_RETRIES", 4))  # 复查上限，防数量永远不回基线时死循环
 
+# 到期必达：条目已过换新时刻、缓存却还是旧数据时，每分钟主动拉一次，直到换新。
+WS_UPDATE_WAIT_SECONDS = _num("WS_UPDATE_WAIT_SECONDS", 60)    # 到期未换新时的重试间隔（秒）
+
+WS_UPDATE_WAIT_MAX = int(_num("WS_UPDATE_WAIT_MAX", 30))       # 单栏目最多催更次数（防数据源故障时无限拉）
+
+_overdue_since = {}   # 栏目键 -> 首次发现「已过期但缓存没换新」的时刻
+
+_overdue_tries = {}   # 栏目键 -> 已主动催更次数（换新后清零）
+
 _STATE_EXPIRY_KEYS = {
     "alerts": "alerts", "events": "events", "fissures": "fissures",
     "steel": "steelPath", "railjack": "fissures",

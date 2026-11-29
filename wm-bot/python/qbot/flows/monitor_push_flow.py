@@ -141,14 +141,116 @@ def _push_priority(ch, tid, key, state, prio, now):
     store._save_seen_priority()             # 基线变了就落盘，重启后不再把现状当「新增」重推
     return result
 
+def _overdue_types(state):
+    """找出「已过换新时刻、缓存里却还留着旧条目」的栏目键。
+
+    这就是「到点了但数据源还没换新」的判据：真换新后旧条目会从数据里消失，
+    该栏目就不会再有 expiry <= 现在的条目。
+    参数：state —— 全量世界状态 dict。
+    返回：栏目键集合（空集 = 该换新的都换新了）。
+    副作用：无（只读 state 与内存订阅表）。
+    """
+    now = time.time()
+    out = set()
+    try:
+        sessions = query._monitored_sessions()
+    except Exception:
+        return out
+    for key in sessions:
+        try:
+            types = query.effective_types(key, st._monitors.get(key))
+        except Exception:
+            continue
+        for t in types:
+            sk = st._STATE_EXPIRY_KEYS.get(t)
+            if not sk:
+                continue
+            try:
+                exps = text._expiries_from(state.get(sk))
+            except Exception:
+                continue
+            if any(e <= now for e in exps):
+                out.add(t)
+    return out
+
+
+def _note_overdue(types):
+    """登记本轮仍过期的栏目，返回还允许主动拉取的栏目键。
+
+    参数：types —— 本轮仍处于「过期未换新」的栏目键集合。
+    返回：允许主动拉取的栏目键集合（超过 WS_UPDATE_WAIT_MAX 次的不再拉，
+          防数据源故障时无限请求）。
+    副作用：更新内存里的首次过期时刻与已催次数；已换新的栏目清零。
+    """
+    now = time.time()
+    with st._lock:
+        for t in list(st._overdue_since.keys()):
+            if t not in types:
+                st._overdue_since.pop(t, None)
+                st._overdue_tries.pop(t, None)
+        allow = set()
+        for t in types:
+            st._overdue_since.setdefault(t, now)
+            n = int(st._overdue_tries.get(t, 0))
+            if n >= st.WS_UPDATE_WAIT_MAX:
+                continue
+            st._overdue_tries[t] = n + 1
+            allow.add(t)
+    return allow
+
+
+def _await_updated(round_no):
+    """到期唤醒后把数据拉到「已换新」；没换新就留给下一轮（每分钟）再拉。
+
+    到点必达的实现：醒来先看监控栏目里还有没有「过期未换新」的条目，有就
+    立刻主动拉一次全量（走 ws.refresh_now，与主任务共用一把锁、不并发请求）。
+    拉完还没换新也不在这里死等 —— 由 _compute_wake_seconds 返回 60 秒把线程
+    每分钟叫醒一次再来一轮，直到换新后 push_once 正常推送、去重记录推进。
+    参数：round_no —— 当前推送轮次（仅日志）。
+    返回：(最新世界状态 dict 或 None, 是否仍有「到期未换新」的栏目)。
+    副作用：可能发一次全量请求、写缓存、写日志。
+    """
+    state = ws.ensure_fresh()
+    if state is None:
+        return None, False
+    overdue = _overdue_types(state)
+    if not overdue:
+        return state, False
+    allow = _note_overdue(overdue)
+    if not allow:
+        mlog._life("催更已达上限", 轮次=round_no,
+                   栏目=",".join(sorted(overdue)), 处理="停止主动拉取，等自然刷新")
+        return state, False
+    try:
+        pulled = ws.refresh_now()
+    except Exception as e:
+        mlog._life("催更拉取失败", 轮次=round_no,
+                   原因=("%s: %s" % (type(e).__name__, str(e)[:100])))
+        return state, True
+    new_state = ws.ensure_fresh() or state
+    left = _overdue_types(new_state)
+    mlog._life("到期未换新", 轮次=round_no, 栏目=",".join(sorted(overdue)),
+               拉取=("已拉取" if pulled else "缓存已新/别人在拉"),
+               剩余=(",".join(sorted(left)) if left else "已换新"))
+    return new_state, bool(left)
+
+
 def _compute_wake_seconds():
-    """下次唤醒前 sleep 的秒数：取所有监控条目里最早的到期时间距现在。
-    算不出（无数据 / 异常）返回 None → 调用方退化回原 10 秒节拍。
+    """下次唤醒前 sleep 的秒数。
+
+    常规：取所有监控条目里最早的到期时间距现在。
+    到期必达：某栏目已过换新时刻但数据还没换新时，返回 WS_UPDATE_WAIT_SECONDS
+    （默认 60 秒），让线程每分钟醒一次去催更（不再按 0 秒空转）；
+    该栏目催更次数到上限后不再靠它叫醒，交给下一次自然刷新。
+    参数：无。
+    返回：秒数；算不出（无数据 / 异常）返回 None → 调用方退化回原节拍。
+    副作用：无（只读缓存与内存状态）。
     """
     try:
         state = ws.ensure_fresh()
         if not state:
             return None
+        now = time.time()
         soonest = None
         for key in query._monitored_sessions():
             types = query.effective_types(key, st._monitors.get(key))
@@ -157,11 +259,15 @@ def _compute_wake_seconds():
                 if not sk:
                     continue
                 for e in text._expiries_from(state.get(sk)):
+                    if e <= now:
+                        if st._overdue_tries.get(t, 0) < st.WS_UPDATE_WAIT_MAX:
+                            return st.WS_UPDATE_WAIT_SECONDS   # 到期没换新：每分钟催一次
+                        continue                    # 已放弃催更：别靠它每分钟叫醒
                     if soonest is None or e < soonest:
                         soonest = e
         if soonest is None:
             return None
-        return max(0.0, soonest - time.time())
+        return max(0.0, soonest - now)
     except Exception as e:
         mlog._flog("计算到期唤醒失败（退化原节拍）: %s" % e)
         return None
@@ -209,13 +315,18 @@ def _push_loop():
         mlog._life("到期唤醒", 轮次=round_no)
         try:
             sub_sig = query._subscription_signature()
-            state0 = ws.ensure_fresh()
+            state0, waiting = _await_updated(round_no)   # 到期必达：没换新就拉
             if state0 is None:
                 mlog._life("跳过本轮", 轮次=round_no, 原因="世界状态为空")
                 continue
             baseline = query._all_session_counts(state0)
             mlog._life("推送开始", 轮次=round_no, 会话数=len(baseline))
             push_once()                        # 唤醒即先推一轮（查询+更新缓存+发送）
+            if waiting:
+                # 数据还没换新：不做「条目数回基线」复查（数量本来就不会变），
+                # 直接走下一轮，按 WS_UPDATE_WAIT_SECONDS（60 秒）节拍继续催更。
+                mlog._life("跳过复查", 轮次=round_no, 原因="数据未换新，每分钟继续拉")
+                continue
             # 反复以 30 秒间隔查询用户数据、更新缓存并发送；数量回到基线即结束
             settle_no = 0
             for _ in range(st.WS_SETTLE_MAX_RETRIES):
