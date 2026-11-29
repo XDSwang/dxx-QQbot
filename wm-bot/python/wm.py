@@ -44,6 +44,7 @@ import urllib.parse
 import urllib.request
 import urllib.error
 import statistics
+import zlib
 from pathlib import Path
 
 try:                      # Unix（Termux / Linux / macOS）：跨进程 flock
@@ -223,7 +224,33 @@ _ipv4_re = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
 _IP_CACHE = {}               # 主机名 -> (IPv4 或 None, 解析时刻)
 _IP_OK_TTL = 3600.0          # 解析成功缓存 1 小时
 _IP_FAIL_TTL = 300.0         # 解析失败缓存 5 分钟（别每 3 秒重试 DNS）
-_pace_lock = threading.Lock()
+_PACE_SHARDS = 8             # 节流锁分片数：不同目标落不同分片，互不排队
+_pace_locks = [threading.Lock() for _ in range(_PACE_SHARDS)]
+
+
+def _pace_shard_of(keys):
+    """把一次访问的目标键映射到节流锁分片号（0 ~ _PACE_SHARDS-1）。
+
+    为什么要分片：以前所有目标共用一把锁，A 目标在锁内 sleep 3~5 秒时，完全不
+    相关的 B 目标也只能排队等 A 睡完，白白多等一个间隔。分片后不同目标各用各的
+    锁，只有真正共享时间戳的目标才排队。
+
+    分片依据必须【跨进程稳定】：Python 内置 hash() 对字符串带随机种子
+    （PYTHONHASHSEED），两个进程对同一个域名可能算出不同分片，锁就失去互斥
+    意义。所以用 zlib.crc32。
+
+    优先取 IP 键：同 IP 的不同域名共用一份时间戳（ip: 键），必须落同一分片，
+    否则它们会并发改写同一个键；解析失败（keys 里没有 ip: 前缀）时退回域名键，
+    此时两者本来就不共享时间戳，各自独立是安全的。
+    参数：keys —— _pace_host_keys 返回的键列表。
+    返回：分片号 int（0 ~ _PACE_SHARDS-1）。
+    副作用：无。
+    """
+    if not keys:
+        return 0
+    primary = next((k for k in keys if k.startswith("ip:")), keys[0])
+    return zlib.crc32(primary.encode("utf-8")) % _PACE_SHARDS
+
 
 
 def resolve_host_ip(host):
@@ -302,7 +329,7 @@ def _pace_record_keys(keys, when=None):
     return t
 
 
-def _pace_lock_path():
+def _pace_lock_path(shard=0):
     """跨进程节流锁文件的路径（放主目录，不放 data/）。
 
     为什么不放 data/：手机 /sdcard 是 fuse，实测两件事都不可行 ——
@@ -311,31 +338,49 @@ def _pace_lock_path():
       几十秒（实测 78 秒）。
     主目录（Termux 的 /data/data/.../home、桌面的用户目录）是 ext4 / NTFS，
     flock 又快又可靠，且进程被杀时内核自动释放锁，不会留残留。
+
+    按分片拆成多个锁文件（pace.lock / pace-1.lock ... pace-7.lock）：不同目标
+    各用各的文件，跨进程也能真正并行；同分片的目标才排队。分片 0 仍叫
+    pace.lock，与旧版本共存时不额外留垃圾。
     可用环境变量 WM_PACE_LOCK_DIR 指定目录（多副本部署想各自独立时用）。
-    参数：无。
+    参数：shard —— 分片号（0 ~ _PACE_SHARDS-1）。
     返回：Path；建不出目录时返回 None（调用方退回进程内互斥）。
+    副作用：首次调用会创建锁目录。
     """
     base = (os.environ.get("WM_PACE_LOCK_DIR") or "").strip()
     d = Path(base) if base else (Path.home() / ".cache" / "wf-bot")
+    name = "pace.lock" if not shard else "pace-%d.lock" % shard
     try:
         d.mkdir(parents=True, exist_ok=True)
-        return d / "pace.lock"
+        return d / name
     except Exception:
         return None
 
 
 class _PaceGuard(object):
-    """节流的互斥区间：进程内 threading 锁 + 跨进程 flock。
+    """节流的互斥区间：进程内分片 threading 锁 + 跨进程分片 flock。
 
     必须把「读上次 → 算等待 → sleep → 写本次」整段都圈进来：否则两个调用方会
     读到同一个旧时刻、各睡同样的时长，然后同时发请求，节流形同虚设。
+
+    锁按目标分片（见 _pace_shard_of）：只有会读写同一批节流键的目标才抢同一把
+    锁，不同 IP 的目标各走各的，A 睡 3~5 秒不再拖住 B。
     flock 阻塞等锁，持有者进程被杀时内核自动释放，无残留、无需超时清理。
+
+    已知取舍：pace.json 仍是单文件（整份原子替换）。两个不同分片的调用若恰好
+    同时写盘，后写的会覆盖先写的键 —— 丢掉的是「更早的时刻」，方向是让下次等
+    得更久（偏保守，不会导致请求过频）。真要彻底消除，得把数据也按分片拆文件，
+    那会改动读写路径与既有 data/pace.json 的兼容性，暂不做。
     """
 
-    def __enter__(self):
-        _pace_lock.acquire()
+    def __init__(self, shard=0):
+        self._shard = int(shard or 0) % _PACE_SHARDS
         self._fh = None
-        path = _pace_lock_path()
+
+    def __enter__(self):
+        _pace_locks[self._shard].acquire()
+        self._fh = None
+        path = _pace_lock_path(self._shard)
         if path is not None and fcntl is not None:
             try:
                 self._fh = open(str(path), "a+")
@@ -359,10 +404,8 @@ class _PaceGuard(object):
                 self._fh.close()
             except Exception:
                 pass
-        _pace_lock.release()
+        _pace_locks[self._shard].release()
         return False
-
-
 def pace_last_access(domain):
     """查询某目标【上次访问时间】（epoch 秒）。
 
@@ -389,6 +432,8 @@ def pace_record(domain, when=None):
     - 其它域名的记录原样保留，只改这一个域名的键。
     用于「自己已经 sleep 过、只想登记一次访问」的场景；
     pace_gate_ex 内部用 _pace_record_keys 一起写「域名键 + IP 键」。
+    注意：这里只写单个域名键、不抢 _PaceGuard（调用方通常已自行串行）；
+    要连 IP 键一起登记、并参与跨进程互斥，用 pace_gate_ex。
     """
     return _pace_record_keys([domain], when)
 
@@ -402,7 +447,8 @@ def pace_gate_ex(domain, min_gap, max_gap):
     - min_gap/max_gap：相邻两次访问该目标的最小/最大间隔（随机取值，避免对齐突刺）；
     - 没访问过（取不到上次时刻）：按完整间隔等待；
     - 时钟回拨（换新设备 / 未校时）时按完整间隔等待，不异常久等、也不跳过节流；
-    - 整段「读→算→sleep→写」在 _PaceGuard 里完成，多线程 / 多进程不会同时挤过。
+    - 整段「读→算→sleep→写」在 _PaceGuard 里完成，多线程 / 多进程不会同时挤过；
+    - 锁按目标分片（_pace_shard_of）：不同 IP 的目标各用各的锁，互不排队。
     参数：domain —— 主机名（可带端口）；min_gap/max_gap —— 间隔下限 / 上限（秒）。
     副作用：可能 sleep 最多 max_gap 秒；写 pace.json；首次会做一次 DNS 解析。
     """
@@ -417,7 +463,7 @@ def pace_gate_ex(domain, min_gap, max_gap):
     if not keys:
         time.sleep(random.uniform(lo, hi))       # 空主机名：至少别裸奔，等一个完整间隔
         return
-    with _PaceGuard():
+    with _PaceGuard(_pace_shard_of(keys)):
         last = _pace_last_of_keys(keys)          # 0.0 = 没访问过 / 回拨 → 按完整间隔等
         gap = random.uniform(lo, hi)
         elapsed = (time.time() - last) if last > 0 else 0.0
