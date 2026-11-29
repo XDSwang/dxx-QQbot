@@ -320,7 +320,7 @@ class TestOnnxOcrBridge(unittest.TestCase):
     """紫卡 OCR 切到 onnx 后：识别行 dict → 文本 → parse 的衔接（mock 模型，离线可跑）。"""
 
     def test_ocr_lines_join_and_parse(self):
-        # onnx_ocr_flow_run 返回按阅读顺序的行 dict，且数值与词条间常无空格（+111.3%暴击伤害）。
+        # 识别层返回按阅读顺序的行 dict，且数值与词条间常无空格（+111.3%暴击伤害）。
         from pathlib import Path
         from unittest import mock
         from qbot.flows import riven_flow
@@ -331,8 +331,10 @@ class TestOnnxOcrBridge(unittest.TestCase):
             {"text": "+1.5m攻击范围", "confidence": 0.9, "det_score": 0.9, "box": []},
             {"text": "", "confidence": 0.1, "det_score": 0.2, "box": []},   # 空行应被丢弃
         ]
+        # OCR 入口已从 onnx_ocr_flow 收敛到 ocr_engine_flow（固定走 ocr-pkg 包、无回退），
+        # mock 的目标要跟着改，否则测的是已经不存在的模块属性。
         with mock.patch.object(riven_flow.Image, "open"), \
-             mock.patch.object(riven_flow.onnx_ocr_flow, "onnx_ocr_flow_run", return_value=fake_lines):
+             mock.patch.object(riven_flow.ocr_engine_flow, "ocr_engine_flow_run", return_value=fake_lines):
             raw_text = riven_flow._ocr_image_to_text(Path("fake.jpg"))
         self.assertEqual(len(raw_text.splitlines()), 3)   # 空行不拼进去
         self.assertIn("暴击伤害", raw_text)
