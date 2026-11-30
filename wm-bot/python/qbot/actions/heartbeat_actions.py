@@ -17,7 +17,18 @@ import time
 
 from ..common import log_store
 
-ALIVE_HEARTBEAT_SECONDS = 10
+# 【设计依据，改前必读】2026-11-30 由 10 秒上调到 20 秒省电：真正写日记的是
+# self_wake_flow.SELF_WAKE_INTERVAL_SECONDS（同值），降到 20 秒一行减少写盘与唤醒次数。
+# 本常量同时是 SELF_WAKE_ESCALATE_AFTER_SECONDS 的基准（+7），两处必须同值，
+# 否则升级链复查会落在「上一行刚写、下一行没写」的边界上误判停摆。
+ALIVE_HEARTBEAT_SECONDS = 20
+# 公网连通性探测（动作层依赖）：连公网 DNS 的 TCP 端口，通=真有网、不通=设备断网。
+# 【设计依据，改前必读】自唤醒亮屏解锁只对「进程被 ColorOS 冻结、但 WiFi 还在」有效；
+# 设备真断网时亮屏救不回网络，纯耗电。连 223.5.5.5:53（阿里公共 DNS，TCP 可达即外网通），
+# 不依赖 DNS 解析、不访问任何业务接口（不受同域名 3~5 秒节流约束）。超时短、失败返回 False。
+NET_PROBE_HOST = "223.5.5.5"
+NET_PROBE_PORT = 53
+NET_PROBE_TIMEOUT_SECONDS = 3
 
 
 ALIVE_FILE_KEY = "WM_QQ_ALIVE_FILE"
@@ -38,7 +49,7 @@ ALIVE_PORT = 9877
 ALIVE_TIMEOUT_SECONDS = 2
 
 
-# 存活日记最多保留的行数：10 秒一行，240 行约 40 分钟，超出从头裁掉，文件恒定几 KB。
+# 存活日记最多保留的行数：20 秒一行，240 行约 80 分钟，超出从头裁掉，文件恒定几 KB。
 ALIVE_DIARY_MAX_LINES = 240
 
 
@@ -61,13 +72,16 @@ WAKE_CONFIG_DIR_NAME = "wake"
 WAKE_CONFIG_FILE_NAME = "qqbot.json"
 
 
-# APP 判定「日记多少秒没更新就算 bot 停摆」：10 秒一行，留 3 行余量。
-# 30 秒是有意的：bot 被完全冻结时它自己发现不了，只能靠 APP 快速兜底，所以这层要敏感。
-# 别调大——调大了完全冻结要晾很久才被救；正常网络抖动由 bot 侧 90 秒阈值兜住，到不了这层。
-ALIVE_STALE_SECONDS = 30
+# APP 判定「日记多少秒没更新就算 bot 停摆」：心跳 20 秒一行，45 秒 = 漏两拍余量。
+# 【设计依据，改前必读】2026-11-30 由 30 秒上调到 45 秒：bot 侧心跳写入周期同步放宽到 20 秒
+# （见 self_wake_flow.SELF_WAKE_INTERVAL_SECONDS），30 秒只剩一行余量，网络抖动时 APP 会误判停摆、
+# 白白亮屏。45 秒仍比 bot 侧 90 秒断联阈值敏感，完全冻结时的救援速度只慢 15 秒，可接受。
+# 注意：APP 实际读 qqbot.json 里的 stale_seconds（本值经 publish_wake_config 写入），
+# 已存在的文件保留手改值，改本常量不会覆盖旧文件，需同步改手机上的 qqbot.json。
+ALIVE_STALE_SECONDS = 45
 
 
-# 两次自唤醒之间最小间隔：避免掉线重连阶段每 10 秒把屏幕点亮一次。
+# 两次自唤醒之间最小间隔：避免掉线重连阶段每 20 秒把屏幕点亮一次。
 # 120 秒与 bot 侧自唤醒冷却同值，两层共用这个节奏；调短会频繁解锁手机，调长会拉慢救援。
 SELF_WAKE_COOLDOWN_SECONDS = 120
 
@@ -83,7 +97,7 @@ SELF_WAKE_ESCALATE_TO = "qqbot_deep"
 
 # 方法一跑完等多少秒再上方法二：期间 APP 每秒复查存活日记，一旦恢复就收手、不做多余点击。
 # 【设计依据，改前必读】必须大于心跳写入周期，否则复查正好落在「上一行刚写、下一行还没写」的
-# 边界上：测得心跳是每 ALIVE_HEARTBEAT_SECONDS（10 秒）一行，若这里也取 10 秒，就可能把「下一拍
+# 边界上：测得心跳是每 ALIVE_HEARTBEAT_SECONDS（20 秒）一行，若这里也取 20 秒，就可能把「下一拍
 # 马上要写」误判成「还没恢复」，白白升级到方法二、把 Termux 杀掉重开一次。
 # 取「周期 + 7 秒」：既跨过整个写入周期，又给恢复留出余量（实测 WAKE+UNLOCK 后 3~8 秒接上心跳）。
 # 改心跳周期时这里自动跟着走，不用手改数字。
@@ -133,7 +147,7 @@ def notify_app_alive():
     返回：True 表示 APP 回了回执；False 表示连不上（APP 没起 / 9877 未监听）。
     副作用：一次本机回环连接（127.0.0.1，不受同域名节流限制），读一次回执即断开。
     前置条件：APP 的 9877 只在无障碍服务连上后才监听；连不上属于正常情况，
-              所以本函数不写日志——否则 APP 一没起，10 秒一条会把 bot_flow.log 刷爆。
+              所以本函数不写日志——否则 APP 一没起，20 秒一条会把 bot_flow.log 刷爆。
     """
     try:
         with socket.create_connection((ALIVE_HOST, ALIVE_PORT),
@@ -149,7 +163,7 @@ def notify_app_alive():
 def start_alive_heartbeat(interval_seconds=ALIVE_HEARTBEAT_SECONDS):
     """动作：起一条 daemon 线程，按间隔反复写存活存证。
 
-    参数：interval_seconds —— 间隔秒，缺省 ALIVE_HEARTBEAT_SECONDS（10 秒）。
+    参数：interval_seconds —— 间隔秒，缺省 ALIVE_HEARTBEAT_SECONDS（20 秒）。
     返回：已启动的线程对象。
     副作用：常驻线程，随进程退出；写盘失败只吞异常，不写日志、不影响消息主链路。
     前置条件：进程启动时调用一次即可——重复调用会起多条线程同时写同一文件。
@@ -219,6 +233,23 @@ def send_app_command(command_text):
         return False, "connect_fail %s" % (e,)
 
 
+def public_network_reachable():
+    """动作：探测设备公网是否可达，供自唤醒判断「亮屏有没有用」。
+
+    参数：无。
+    返回：True 表示外网 TCP 可达（WiFi 正常，问题多半是进程被冻结，亮屏有意义）；
+          False 表示真断网（亮屏救不回网络，应跳过，避免每轮白点亮一次屏幕）。
+    副作用：一次到公网 DNS 的短连接（非业务域名，不受同域名节流约束），无写盘、无日志。
+    前置条件：任意线程可调用；任何异常（超时/无路由/被拒）都按 False 处理，绝不外抛影响主链路。
+    """
+    try:
+        with socket.create_connection((NET_PROBE_HOST, NET_PROBE_PORT),
+                                      timeout=NET_PROBE_TIMEOUT_SECONDS):
+            return True
+    except Exception:
+        return False
+
+
 def wake_config_dir():
     """看护配置目录：<项目父目录>/wake（与 logs 并列，便于人工改配置时一眼找到）。
 
@@ -238,7 +269,7 @@ def wake_config_enabled():
     【设计依据，改前必读】开关放在 qqbot.json 里而不是代码里，是为了让
     「暂时不需要唤醒服务」时只改一个文件、两层（APP 兜底 + bot 自唤醒）同时停，
     不用改代码、不用重新打包、不用重启进程——APP 侧每轮扫描本来就认这个标志，
-    bot 侧每轮自唤醒前也来读一次，下一轮（约 10 秒）生效。
+    bot 侧每轮自唤醒前也来读一次，下一轮（约 20 秒）生效。
     文件不存在 / 读坏 / 没写 enabled 时按 True 处理（缺省参与看护）。
     """
     path = os.path.join(wake_config_dir(), WAKE_CONFIG_FILE_NAME)
@@ -271,7 +302,8 @@ def publish_wake_config(name="qqbot", enabled=True):
         "stale_seconds": ALIVE_STALE_SECONDS,
         "cooldown_seconds": SELF_WAKE_COOLDOWN_SECONDS,
         "commands": list(SELF_WAKE_COMMANDS),
-        # 两条线：方法一（上面的 WAKE/UNLOCK）无效满 10 秒，APP 自动升级到方法二配置。
+        # 两条线：方法一（上面的 WAKE/UNLOCK）无效满 escalate_after_seconds 秒，
+        # APP 自动升级到方法二配置（当前值 ≈ 心跳周期 + 7 秒）。
         # 缺这两个字段时旧文件也能被补齐，不会因为「文件早就存在」而丢掉第二条线。
         "escalate_to": SELF_WAKE_ESCALATE_TO,
         "escalate_after_seconds": SELF_WAKE_ESCALATE_AFTER_SECONDS,

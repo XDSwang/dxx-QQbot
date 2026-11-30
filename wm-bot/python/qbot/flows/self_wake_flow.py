@@ -7,7 +7,8 @@
 顺序与条件（每轮）：
 1. 先 append_alive_diary 追加一行存活日记（严格递增序号），APP 侧靠文件 mtime 判 bot 有没有被调度；
 2. 再调 health_probe() 拿 (是否健康, 说明)，健康就直接进入下一轮，绝不去点屏幕；
-3. 只有「不健康」且距上次唤醒超过 SELF_WAKE_COOLDOWN_SECONDS，才按 SELF_WAKE_COMMANDS
+3. 不健康时先探公网：真断网就跳过本轮（亮屏救不回网络，纯耗电），只有外网可达才继续；
+4. 满足上一步且距上次唤醒超过 SELF_WAKE_COOLDOWN_SECONDS，才按 SELF_WAKE_COMMANDS
    的顺序依次调 APP 接口（先 WAKE 亮屏、再 UNLOCK 上滑解锁）——只亮屏会停在锁屏，等于没解冻。
 """
 
@@ -16,15 +17,18 @@ import time
 
 from ..actions import heartbeat_actions, log_actions
 
-SELF_WAKE_INTERVAL_SECONDS = 10
+# 【设计依据，改前必读】2026-11-30 由 10 秒上调到 20 秒省电：这是存活日记写入 + 自唤醒巡检
+# 的周期，与 heartbeat_actions.ALIVE_HEARTBEAT_SECONDS 同值。APP 侧 stale_seconds 已同步到 45 秒
+# （= 两拍余量）；单独改本值不改那个会误报停摆。
+SELF_WAKE_INTERVAL_SECONDS = 20
 
 
 # 多久没收到网关任何帧 / 心跳 ACK 就算「不健康」。
 # 【设计依据，改前必读】90 秒 ≈ 两拍心跳（间隔 41.25s），是有意放宽的，别调小：
 # - 普通网络抖动的空窗只有 5~20 秒（日志多次实测 5.3/5.4s），抖一下就亮屏解锁手机，一天几十次没人受得了；
 # - 90 秒内的断联只安静重连、不碰屏幕；超过才判定「不对劲」出手；
-# - bot 被完全冻结的场景轮不到这层（自己发现自己不了），由 APP 侧看日记停更 30 秒兜底（ALIVE_STALE_SECONDS）。
-# 三层分工：抖动几秒→都不动；活着但断联 90s+→bot 自己解锁；完全冻住→APP 30 秒兜底。
+# - bot 被完全冻结的场景轮不到这层（自己发现自己不了），由 APP 侧看日记停更 45 秒兜底（ALIVE_STALE_SECONDS）。
+# 三层分工：抖动几秒→都不动；活着但断联 90s+ 且外网可达→bot 自己解锁；完全冻住→APP 45 秒兜底。
 SELF_WAKE_UNHEALTHY_SECONDS = 90
 
 
@@ -60,6 +64,13 @@ def run_self_wake_cycle(sequence, health_probe, last_wake_at, now=None):
         return last_wake_at, ""
     if now - float(last_wake_at or 0.0) < SELF_WAKE_COOLDOWN_SECONDS:
         return last_wake_at, ""
+    # 断网门禁：真断网时亮屏+解锁救不回网络，只会白白点亮屏幕耗电。
+    # 这里已经过健康判定和冷却，只在「真的准备唤醒了」才探一次公网（3 秒超时，非业务接口不受节流）。
+    # 探不通则跳过本轮、不更新 last_wake_at，网络恢复后下一轮会立即补上唤醒。
+    if not heartbeat_actions.public_network_reachable():
+        note = "自唤醒 seq=%d 断网跳过（外网不可达）原因=%s" % (int(sequence), reason)
+        log_actions.flog(note)
+        return last_wake_at, note
     results = []
     for command in SELF_WAKE_COMMANDS:
         ok, reply = heartbeat_actions.send_app_command(command)
@@ -75,7 +86,7 @@ def start_self_wake_loop(health_probe, interval_seconds=SELF_WAKE_INTERVAL_SECON
     """组合：起一条 daemon 线程，按间隔反复跑 run_self_wake_cycle。
 
     参数：health_probe —— 无参可调用对象，返回 (是否健康, 说明)；
-          interval_seconds —— 间隔秒，缺省 SELF_WAKE_INTERVAL_SECONDS（10 秒）。
+          interval_seconds —— 间隔秒，缺省 SELF_WAKE_INTERVAL_SECONDS（20 秒）。
     返回：已启动的线程对象。
     副作用：常驻线程随进程退出；单轮异常只吞掉并继续下一轮（否则一次探测失败会把整条保活链带走）。
     前置条件：进程启动时调用一次即可；重复调用会起多条线程写同一个日记文件。

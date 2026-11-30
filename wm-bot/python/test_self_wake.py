@@ -3,7 +3,8 @@
 三个回归点：
 1. 连接健康时绝不去点屏幕（否则手机每 10 秒亮一次，电池扛不住）；
 2. 不健康时按 WAKE → UNLOCK 的顺序调接口（只亮屏会停在锁屏，等于没解冻）；
-3. 日记必须裁掉旧行，不能越写越大。
+3. 日记必须裁掉旧行，不能越写越大；
+4. 真断网时跳过亮屏解锁（救不回网络，纯耗电），且不更新冷却基准，恢复后能立即补唤醒。
 """
 import json
 import os
@@ -42,6 +43,7 @@ class TestSelfWakeCycle(unittest.TestCase):
 
         with mock.patch.object(heartbeat_actions, "append_alive_diary"), \
                 mock.patch.object(heartbeat_actions, "send_app_command", side_effect=fake_send), \
+                mock.patch.object(heartbeat_actions, "public_network_reachable", return_value=True), \
                 mock.patch.object(self_wake_flow.log_actions, "flog"):
             last_wake, note = self_wake_flow.run_self_wake_cycle(
                 7, _probe(False, "最后帧=120s前"), 0.0, now=2000.0)
@@ -49,6 +51,18 @@ class TestSelfWakeCycle(unittest.TestCase):
         self.assertEqual(last_wake, 2000.0)
         self.assertIn("seq=7", note)
         self.assertIn("最后帧=120s前", note)
+
+    def test_offline_skips_wake_and_keeps_last_wake(self):
+        """真断网时不亮屏、不更新上次唤醒时刻——网络恢复后下一轮能立即补唤醒。"""
+        with mock.patch.object(heartbeat_actions, "append_alive_diary"), \
+                mock.patch.object(heartbeat_actions, "send_app_command") as send, \
+                mock.patch.object(heartbeat_actions, "public_network_reachable", return_value=False), \
+                mock.patch.object(self_wake_flow.log_actions, "flog"):
+            last_wake, note = self_wake_flow.run_self_wake_cycle(
+                11, _probe(False, "最后帧=130s前"), 0.0, now=4000.0)
+        send.assert_not_called()                       # 断网一律不发 WAKE/UNLOCK
+        self.assertEqual(last_wake, 0.0)               # 不更新冷却基准，恢复后立即补
+        self.assertIn("断网跳过", note)
 
     def test_first_command_fails_stops_chain(self):
         sent = []
@@ -59,6 +73,7 @@ class TestSelfWakeCycle(unittest.TestCase):
 
         with mock.patch.object(heartbeat_actions, "append_alive_diary"), \
                 mock.patch.object(heartbeat_actions, "send_app_command", side_effect=fake_send), \
+                mock.patch.object(heartbeat_actions, "public_network_reachable", return_value=True), \
                 mock.patch.object(self_wake_flow.log_actions, "flog"):
             _, note = self_wake_flow.run_self_wake_cycle(
                 8, _probe(False), 0.0, now=2100.0)
