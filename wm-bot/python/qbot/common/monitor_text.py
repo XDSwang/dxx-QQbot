@@ -11,11 +11,31 @@ import worldstate as ws
 from . import monitor_state as st, monitor_log as mlog
 
 
+# 这几个栏目有专用分词过滤（纪 / 任务类型 / 地点），格式函数本身就接受 toks，
+# 走原路径；其余栏目走新增的通用 state 过滤（见 worldstate.filter_state_for_column）。
+_NATIVE_TOKEN_COLUMNS = ("fissures", "steel", "railjack", "bounty")
+
+
 def _col_text(state, t, key):
-    """格式化某栏目；对 fissures / steel / bounty 应用本会话的维度过滤（key 为会话）。"""
+    """格式化某栏目；按本会话过滤词缩小范围（key 为会话）。
+
+    裂缝系走格式函数自带的 tokens 过滤；其余栏目先过滤 state 数据再格式化，
+    没有 state 字段映射的（如平原昼夜）退化为格式化后整段文本匹配。
+    """
     toks = (st._fissure_filters.get(key) or {}).get(t) if key else None
     try:
-        return ws.TYPES[t][1](state, toks) if toks else ws.TYPES[t][1](state)
+        if not toks:
+            return ws.TYPES[t][1](state)
+        if t in _NATIVE_TOKEN_COLUMNS:
+            return ws.TYPES[t][1](state, toks)
+        filtered, matched = ws.filter_state_for_column(state, t, toks)
+        if matched == 0 or matched is None and not ws.generic_text_matches(
+                ws.TYPES[t][1](state), toks):
+            return "%s：（按「%s」%s）" % (
+                ws.TYPES[t][0], "、".join(str(x) for x in toks), NO_MATCH_MARK)
+        if matched is None:                       # 文本兜底命中：原样返回
+            return ws.TYPES[t][1](state)
+        return ws.TYPES[t][1](filtered)
     except Exception:
         return ""
 
@@ -27,9 +47,13 @@ def _event_keys(state, t, key=None):
     返回 None 表示本轮取不到可靠数据，调用方应跳过、不动基线。
     """
     try:
+        toks = (st._fissure_filters.get(key) or {}).get(t) if key else None
+        # alerts / events 有条目级稳定键（含 expiry / 奖励 / 描述），别退化成整栏签名。
+        # 带通用过滤词时先用过滤后的 state 算键，无关条目增删就不触发误推。
         if t == "alerts":
+            data = (ws.filter_state_for_column(state, t, toks)[0] if toks else state)
             out = set()
-            for a in (state.get("alerts") or []):
+            for a in (data.get("alerts") or []):
                 m = a.get("mission") or {}
                 rw = a.get("reward") or {}
                 out.add("|".join(str(x) for x in (
@@ -38,14 +62,16 @@ def _event_keys(state, t, key=None):
                     rw.get("credits"), a.get("expiry"))))
             return out
         if t == "events":
+            data = (ws.filter_state_for_column(state, t, toks)[0] if toks else state)
             return {"|".join(str(x) for x in (e.get("description"), e.get("expiry")))
-                    for e in (state.get("events") or [])}
+                    for e in (data.get("events") or [])}
         # 其它栏目没有「条目列表」结构：用稳定化后的整栏文本当一个键，
-        # 粒度粗一些，但任何栏目都能被配成主推。
-        # fissures / steel 应用本会话维度过滤，使过滤后的「内容变化」才判定新增。
-        toks = (st._fissure_filters.get(key) or {}).get(t) if key else None
-        txt = ws.TYPES[t][1](state, toks) if toks else ws.TYPES[t][1](state)
-        return {stable_sig(txt)} if txt else set()
+        # 粒度粗一些，但任何栏目都能被配成主推。复用 _col_text 的过滤逻辑，
+        # 使裂缝系 / 通用栏目过滤后的「内容变化」才判定新增。
+        txt = _col_text(state, t, key)
+        if not txt or is_no_match(txt):
+            return set()
+        return {stable_sig(txt)}
     except Exception:
         return None
 

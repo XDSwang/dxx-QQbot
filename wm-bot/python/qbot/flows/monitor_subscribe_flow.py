@@ -344,7 +344,7 @@ def notify_gateway_resumed(now=None):
     return True
 
 def load_filters():
-    """启动时恢复上次保存的裂缝维度过滤；坏文件 / 字段不认识都当空。"""
+    """启动时恢复上次保存的栏目过滤（裂缝系 + 通用）；坏文件 / 字段不认识都当空。"""
     p = config.filter_file()
     data = {}
     try:
@@ -358,8 +358,7 @@ def load_filters():
                 if ch not in ("group", "private") or not tid:
                     continue
                 f = {c: list(toks) for c, toks in v.items()
-                     if c in ("fissures", "steel", "railjack", "bounty")
-                     and isinstance(toks, list)}
+                     if c in ws.TYPES and isinstance(toks, list)}
                 if f:
                     data[(ch, tid)] = f
     except Exception:
@@ -485,8 +484,8 @@ def set_sender(fn):
 def start_monitor(channel, target_id, types, filters=None, at_user=None):
     """开启某会话的监控；types 为 worldstate.TYPES 的键集合。
 
-    filters：可选 {栏目键: [过滤 token...]}，仅对 fissures / steel 有意义；
-    写盘后重启自动恢复。
+    filters：可选 {栏目键: [过滤 token...]}。裂缝系（fissures / steel / railjack /
+    bounty）走专用分词；其余栏目走通用 state 过滤。写盘后重启自动恢复。
     at_user：发指令的人（群成员号 / 用户 OpenID）。推送时 @ 他，
              让「@机器人 监控 警报」开出来的推送找得到是谁开的。
     """

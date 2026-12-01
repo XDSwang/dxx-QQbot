@@ -1823,6 +1823,23 @@ def _tokenize_fissure(text):
     return conds, re.sub(r"\s+", "", t)
 
 
+def parse_generic_tokens(text):
+    """把通用过滤词串切成一组【必需条件】（AND），供非裂缝栏目过滤用。
+
+    复用 _tokenize_fissure 的词表（任务类型 / 纪 / 地点）长词优先切，
+    切完的残留按空白 / 标点再切，一并作为过滤词——这样任意栏目都能用自己的
+    关键词过滤（如「监控 新闻 更新」「监控 仲裁 阋神星」），不限于预设词表。
+    过滤后无匹配时格式层会如实回「按「X」过滤后当前无匹配」，用户看得见打错了。
+    参数：text —— 过滤词串（已剔掉栏目名）。
+    返回：list[str] 过滤词。副作用：无。
+    """
+    conds, leftover = _tokenize_fissure(text)
+    for w in re.split(r"[\s,，、/]+", leftover):
+        if w:
+            conds.append(w)
+    return conds
+
+
 def parse_fissure_tokens(text):
     """把裂缝过滤词串切成一组【必需条件】（AND）：每个条件都是裂缝条目的子串。
 
@@ -1890,6 +1907,78 @@ def _fissure_matches(f, tokens):
             continue
         return False
     return True
+
+
+# ----------------------------- 通用栏目过滤（所有栏目） -----------------------------
+# 裂缝 / 钢铁 / 九重天 / 赏金已有专用分词过滤（纪 / 任务类型 / 地点，见上）。
+# 这里给【其余所有栏目】补一层通用过滤：把过滤词按 AND 匹配到栏目原始数据上，
+# list 型（警报 / 事件 / 入侵 / 新闻…）筛条目，dict 型（仲裁 / 突击 / 商人…）整栏命中。
+# 只服务监控层，格式函数保持原样（不塞 tokens 参数），避免动到 28 个格式函数。
+_GENERIC_COLUMN_KEYS = {
+    "alerts": "alerts", "events": "events", "invasions": "invasions",
+    "news": "news", "syndicate": "syndicateMissions", "bountyrot": "bounties",
+    "tenet": "tenetCoda", "coda": "tenetCoda", "upgrades": "globalUpgrades",
+    "daily": "dailyDeals", "varzia": "varzia", "arbitration": "arbitration",
+    "sortie": "sortie", "voidtrader": "voidTrader", "nightwave": "nightwave",
+    "outpost": "sentientOutpost", "construction": "constructionProgress",
+    "circuit": "circuit",
+}
+
+
+def _flat_text(value):
+    """把任意结构（dict / list / 标量）里的字符串值拼成可匹配的小写文本。
+
+    参数：value —— 任意嵌套的 dict / list / 标量。
+    返回：拼接后的小写字符串（不含 None）。
+    副作用：无。
+    """
+    if isinstance(value, dict):
+        return " ".join(_flat_text(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return " ".join(_flat_text(v) for v in value)
+    return str(value).lower() if value is not None else ""
+
+
+def generic_text_matches(text, tokens):
+    """文本级通用过滤兜底：所有过滤词（AND）都出现在文本里才算命中。
+
+    用于没有 state 字段映射的栏目（平原昼夜 / 各区域时间…）：格式化成文本后整段匹配。
+    参数：text —— 栏目格式化文本；tokens —— 过滤词列表。
+    返回：bool 是否全部命中。副作用：无。
+    """
+    low = str(text or "").lower()
+    return all(str(tok).lower() in low for tok in (tokens or []))
+
+
+def filter_state_for_column(state, t, tokens):
+    """按过滤词过滤 state 里栏目 t 的原始数据，返回 (新 state, 命中数)。
+
+    list 型栏目筛掉不含全部过滤词的条目；dict 型整栏命中记 1、没命中记 0。
+    参数：state —— 完整世界状态 dict；t —— TYPES 键；tokens —— 过滤词（AND）。
+    返回：(state', matched)。matched=-1 表示未带词（不过滤）；matched=None 表示
+    该栏目没有 state 字段映射，调用方需改用 generic_text_matches 文本兜底。
+    副作用：无（只在有命中条目时浅拷贝 state 并替换该栏目键，不改入参）。
+    """
+    toks = [str(x).lower() for x in (tokens or []) if str(x).strip()]
+    if not toks:
+        return state, -1
+    key = _GENERIC_COLUMN_KEYS.get(t)
+    if key is None:
+        return state, None
+    raw = (state or {}).get(key)
+    if raw is None:
+        return state, 0
+
+    def hit(obj):
+        blob = _flat_text(obj)
+        return all(tok in blob for tok in toks)
+
+    if isinstance(raw, list):
+        kept = [it for it in raw if hit(it)]
+        new_state = dict(state)
+        new_state[key] = kept
+        return new_state, len(kept)
+    return (state, 1) if hit(raw) else (state, 0)
 
 
 def tier_name(tier):
@@ -2968,6 +3057,18 @@ def _parse_monitor(rest):
         out.setdefault("fissure_filter", {})["railjack"] = rj_toks
     if bounty_toks:
         out["bounty_filter"] = bounty_toks
+    # 通用过滤：单一栏目时，把没被识别成栏目名的剩余词挂到该栏目。
+    # 只对单栏目生效——多栏目（如「监控 仲裁 警报」）时过滤词归属不清，宁可不挂，
+    # 也别把「防御」误当成警报的过滤条件。赏金 / 裂缝系已有专用过滤，走上面的分支。
+    if len(types) == 1:
+        only = next(iter(types))
+        if only not in ("fissures", "steel", "railjack", "bounty", "bountyrot"):
+            rest = low
+            for kw in used:                       # 已识别的栏目名不是过滤词
+                rest = rest.replace(kw, " ")
+            gen = parse_generic_tokens(rest)
+            if gen:
+                out.setdefault("fissure_filter", {})[only] = gen
     return out
 
 
@@ -3001,6 +3102,11 @@ HELP_TEXT = (
     "                      · 私聊直接发「监控」→ 同样看你自己的监控。\n"
     "                      ⚠️ 裸「监控 不认识的词」不会全开，会提示你怎样用；\n"
     "                         要监控全部栏目，必须发完整的「监控全部」。\n"
+    "  ★ 任意栏目都能加关键词缩小范围：监控 <栏目> <关键词>\n"
+    "     例：监控 仲裁防御（只在防御任务时推）  监控 仲裁 拦截\n"
+    "         监控 警报 火星   监控 入侵 火星   监控 新闻 更新\n"
+    "     多词 AND；按节点 / 任务类型 / 敌人 / 地区匹配；无匹配时静默不推。\n"
+    "     ⚠️ 一次只监控单个栏目时才能带关键词；多栏目并列时不挂过滤。\n"
     "  裂缝可按维度缩小：纪（古/前/中/后/安魂/全能）+ 星球（火星…）+ 任务类型（中断…）\n"
     "                     例：监控 裂缝 后纪   监控 裂缝 火星 中断   监控 钢铁裂缝 古纪\n"
     "                         监控 九重天 后纪   监控 九重天 前纪\n"
