@@ -56,11 +56,15 @@ class TestAlreadySubscribed(unittest.TestCase):
     def setUp(self):
         self._snap = {k: {t: set(u) for t, u in v.items()}
                       for k, v in st._subs.items()}
+        self._sw_snap = {k: dict(v) for k, v in st._switches.items()}
         st._subs.clear()
+        st._switches.clear()
 
     def tearDown(self):
         st._subs.clear()
         st._subs.update(self._snap)
+        st._switches.clear()
+        st._switches.update(self._sw_snap)
 
     def test_none_subscribed_yet(self):
         self.assertEqual(
@@ -89,6 +93,25 @@ class TestAlreadySubscribed(unittest.TestCase):
         self.assertEqual(
             query.already_subscribed_types(None, "G1", ["arbitration"]),
             [],
+        )
+
+    def test_closed_type_counts_as_first_time(self):
+        """已显式关闭的栏目算「首次」，重发监控应回「已开始监控」而非「已在监控」。"""
+        st._subs[KEY] = {"arbitration": {"U1"}}
+        st._switches[KEY] = {"arbitration": False}
+        self.assertEqual(
+            query.already_subscribed_types("group", "G1", ["arbitration"]),
+            [],
+        )
+
+    def test_closed_and_open_types_mixed(self):
+        """同一会话里：关闭的栏目判首次、仍开启的判重复，互不影响。"""
+        st._subs[KEY] = {"arbitration": {"U1"}, "steel": {"U1"}}
+        st._switches[KEY] = {"arbitration": False, "steel": True}
+        self.assertEqual(
+            query.already_subscribed_types(
+                "group", "G1", ["arbitration", "steel"]),
+            ["steel"],
         )
 
 

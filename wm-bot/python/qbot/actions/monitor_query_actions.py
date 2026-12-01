@@ -283,14 +283,17 @@ def already_subscribed_types(channel, target_id, types):
 
     channel：会话通道（group / private）；target_id：会话目标 id；
     types：本次「监控」指令解析出的栏目键列表。
-    返回：已订阅栏目键列表；无订阅返回空列表。无副作用。
+    返回：仍生效的已订阅栏目键列表；无订阅返回空列表。无副作用。
+    说明：被「X=关闭」显式关掉的栏目哪怕 _subs 残留也算首次，不进这个列表，
+          让重发监控回「已开始监控」而不是「已在监控」。
     """
     if channel is None or target_id in (None, ""):
         return []
     key = (channel, str(target_id))
     with st._lock:
         subs = st._subs.get(key) or {}
-    return [t for t in types if t in subs]
+        switches = st._switches.get(key) or {}
+    return [t for t in types if t in subs and switches.get(t) is not False]
 
 def _subscription_signature():
     """监控集指纹：哪些会话、各订阅了哪些类型。用于检测用户中途取消/新增监控，
