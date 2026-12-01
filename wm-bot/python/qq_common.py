@@ -1075,11 +1075,21 @@ def handle_ws(text, ctx=None, force_image=False, force_text=False):
             filters["bounty"] = bounty_toks
         # 记下发起人：之后这个会话的监控推送会 @ 他（私聊没有 @ 概念，不记）
         at_user = (ctx.get("user_id") or ctx.get("sender_id")) if ch == "group" else None
+        # 先取已订阅栏目（必须在 start_monitor 之前，否则本次订阅会混进来）
+        repeat = ws_monitor.already_subscribed_types(ch, tid, cmd["types"])
         ws_monitor.start_monitor(ch, tid, set(cmd["types"]), filters=filters,
                                  at_user=at_user)
         names = "、".join(worldstate.TYPES[t][0] for t in cmd["types"] if t in worldstate.TYPES)
+        # 重复监控：如实说明已订阅，并带上当前任务信息，别再误说「已开始监控」
+        if repeat:
+            repeat_names = "、".join(worldstate.TYPES[t][0] for t in repeat
+                                     if t in worldstate.TYPES)
+            msg = ("♻️ 本群已在监控：%s（重复设置已按本次更新）。\n" % repeat_names)
+            task_info = worldstate.format_for(repeat)
+            if task_info:
+                msg += task_info + "\n"
         # 监控所有：明确点出「全部 N 个栏目」并列出清单，避免只回一句含糊确认
-        if len(cmd["types"]) >= len(worldstate.TYPES):
+        elif len(cmd["types"]) >= len(worldstate.TYPES):
             msg = ("✅ 已开启本群全部 %d 个栏目的监控：\n%s\n"
                    % (len(worldstate.TYPES), names))
         else:

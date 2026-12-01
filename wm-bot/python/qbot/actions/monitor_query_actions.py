@@ -278,6 +278,20 @@ def effective_types(key, raw_types):
             out.discard(t)
     return out
 
+def already_subscribed_types(channel, target_id, types):
+    """从本次指令点到的栏目里挑出本会话此前已订阅的那些，保持传入顺序。
+
+    channel：会话通道（group / private）；target_id：会话目标 id；
+    types：本次「监控」指令解析出的栏目键列表。
+    返回：已订阅栏目键列表；无订阅返回空列表。无副作用。
+    """
+    if channel is None or target_id in (None, ""):
+        return []
+    key = (channel, str(target_id))
+    with st._lock:
+        subs = st._subs.get(key) or {}
+    return [t for t in types if t in subs]
+
 def _subscription_signature():
     """监控集指纹：哪些会话、各订阅了哪些类型。用于检测用户中途取消/新增监控，
     以便重新标定 settle 基线（见 push._push_loop）。订阅不变则指纹不变。"""

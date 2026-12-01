@@ -2768,6 +2768,14 @@ KEYWORDS = {
     "新闻": "news", "news": "news",
     "全部": "__all__", "all": "__all__", "全": "__all__",
 }
+# 推送标签原名一律可当指令：从 TYPES 派生补齐，避免人工维护 KEYWORDS 漏项
+# （2026-12-01「全局加成/Darvo特惠」照着推送标签打开关却失效）。
+# setdefault 不覆盖上面已手工登记的同名键，只补缺的标签全名。
+# 同时登记小写版：parse_ws_command 会 lower 整句，含大写字母的标签
+# （如 Darvo特惠）小写后才查得到。
+for _t, (_label, _fmt) in TYPES.items():
+    KEYWORDS.setdefault(_label, _t)
+    KEYWORDS.setdefault(_label.lower(), _t)
 
 # ----------------------------- 主推开关指令 -----------------------------
 # 群里 / 私聊直接发消息就能改开关，不用改 data/config.txt、不用重启：

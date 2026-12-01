@@ -32,6 +32,7 @@ load_subs = _sub.load_subs
 restore_last_sent = _sub.restore_last_sent
 restore_seen_priority = _sub.restore_seen_priority
 pending_for = _query.pending_for
+already_subscribed_types = _query.already_subscribed_types
 switch_status_text = _query.switch_status_text
 group_monitor_text = _query.group_monitor_text
 my_monitor_text = _query.my_monitor_text
