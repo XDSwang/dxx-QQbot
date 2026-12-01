@@ -488,6 +488,9 @@ def start_monitor(channel, target_id, types, filters=None, at_user=None):
     bounty）走专用分词；其余栏目走通用 state 过滤。写盘后重启自动恢复。
     at_user：发指令的人（群成员号 / 用户 OpenID）。推送时 @ 他，
              让「@机器人 监控 警报」开出来的推送找得到是谁开的。
+    副作用：写盘订阅 / 过滤 / @ 用户；若本次栏目此前被「X=关闭」显式关过，
+            一并清掉该关闭标记（只清本次点到的栏目），否则 effective_types
+            仍会把它剔除，重新监控不生效。
     """
     key = (channel, str(target_id))
     uid = str(at_user) if at_user else ""
@@ -495,6 +498,17 @@ def start_monitor(channel, target_id, types, filters=None, at_user=None):
         # 会话里可能不止一个人开过监控：这里只合并，不覆盖别人的栏目，
         # 否则群里 A 开了警报、B 再开裂缝，A 的警报就被顶掉了。
         st._monitors.setdefault(key, set()).update(types)
+        # 「X=关闭」写下的 False 会一直压着栏目：用户重新发「监控 X」就是
+        # 要恢复推送，必须清掉它（2026-12-01 仲裁防御全天不推的根因）。
+        sw = st._switches.get(key)
+        reopened = False
+        if sw:
+            for t in types:
+                if sw.get(t) is False:
+                    sw.pop(t, None)
+                    reopened = True
+        if reopened:
+            store._save_switches()
         cols = st._subs.setdefault(key, {})
         for t in types:
             cols.setdefault(t, set()).add(uid)
