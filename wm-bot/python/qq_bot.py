@@ -73,6 +73,10 @@ def _run_onebot():
     saved_a = ws_monitor.load_at_users()
     if saved_a:
         print(f"[qq_bot] 已恢复 {saved_a} 个会话的监控发起人", file=sys.stderr)
+    # 恢复群权限判定与「群」参数（不@）订阅标记
+    from qbot.actions import group_permission_actions as gp
+    gp.load_permissions()
+    gp.load_no_at()
     # 恢复成员级订阅（谁开了哪个栏目）：群里「停止监控」只撤自己，「停止全部监控」才清全群
     saved_s = ws_monitor.load_subs()
     if saved_s:

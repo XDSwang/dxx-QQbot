@@ -11,7 +11,7 @@ import worldstate as ws
 from ..common import (monitor_state as st, monitor_config as config,
                       monitor_text as text, monitor_log as mlog)
 from ..actions import (monitor_store_actions as store, monitor_query_actions as query,
-                       monitor_send_actions as send)
+                       monitor_send_actions as send, group_permission_actions as gp)
 
 
 def _resume_recheck(round_no):
@@ -94,10 +94,14 @@ def _push_priority(ch, tid, key, state, prio, now):
     for t, body in bodies.items():
         x = body + ("\n\n（新增 %d 条 · 即时推送，不等周期；发「停止监控」可关闭）"
                     % total_added)
+        # 与周期推送一致：「群」参数过滤 @ 名单；低频栏目未开权限时附开启指引。
+        ats = gp.filter_at_users(ch, tid, t, query.at_users_for(ch, tid, t))
+        if gp.need_reminder(ch, tid, t):
+            x += "\n\n" + gp.PERMISSION_REMINDER
         ok = False
         if st._sender is not None and send._probe_allowed(key, now):
             try:
-                ok = bool(send._send_one(ch, tid, x, query.at_users_for(ch, tid, t)))
+                ok = bool(send._send_one(ch, tid, x, ats))
             except Exception:
                 ok = False          # 被频控 / 网络抖动都不致命，下个周期再试
             send._note_probe(ok, key)
@@ -492,10 +496,17 @@ def push_once():
                 continue                    # 该栏目内容没变，跳过
             if rec and now - rec[1] < config.active_min_gap():
                 continue                    # 该栏目刚推过，太频繁，跳过
+            # 「群」参数：本栏订阅者若标了不 @，从这份推送的 @ 名单里剔除
+            ats = gp.filter_at_users(ch, tid, t, query.at_users_for(ch, tid, t))
+            # 低频栏目（≥3天）：本群没开「获取群聊信息范围」时，正文后附开启指引，
+            # 每次都加；已开权限的群 / 高频栏目不加。提醒不进签名，只影响实际发出文本。
+            send_text = x
+            if gp.need_reminder(ch, tid, t):
+                send_text = x + "\n\n" + gp.PERMISSION_REMINDER
             ok = False
             if st._sender is not None and send._probe_allowed(key, now):
                 try:
-                    ok = bool(send._send_one(ch, tid, x, query.at_users_for(ch, tid, t)))
+                    ok = bool(send._send_one(ch, tid, send_text, ats))
                 except Exception:
                     ok = False              # 被频控 / 网络抖动都不致命，下个周期再试
                 send._note_probe(ok, key)        # 只有真去试了才更新探测时刻

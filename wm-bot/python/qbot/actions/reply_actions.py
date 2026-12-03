@@ -218,6 +218,10 @@ def reply_at_tag(ctx, kind):
     if kind != "group" or not (ctx or {}).get("at_me"):
         return ""
     c = ctx or {}
+    # 指令末尾带「群」参数：本次回复不 @ 发起人（无全量权限时靠 @ 才收得到，
+    # 用户主动要求把回复当普通群消息发，不 @ 回去）。
+    if c.get("no_at"):
+        return ""
     # 官方 @ 标签只认 member_openid；但个别事件里它可能为空（只剩 user_openid），
     # 此时回退到入站时记下的 user_id，否则就会出现「@ 了机器人，回复却不 @ 我」。
     mid = str(c.get("member_openid") or c.get("user_id") or "").strip()

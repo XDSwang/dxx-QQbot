@@ -2866,6 +2866,8 @@ def is_switch_command(text):
 
 HELP_WORDS = {"世界", "世界状态", "worldstate", "ws"}  # 世界状态专项总览（全部命令见「帮助」/「?」）
 PLAN_WORDS = {"计划", "plan", "schedule", "到期", "刷新计划"}
+# 群权限检测：回报机器人当前判定该群有没有开「获取群聊信息范围」。
+PERM_WORDS = {"检测权限", "权限检测", "检测群权限", "群权限", "perm"}
 
 # 「停止全部监控」的口语写法：出现在停止指令里就表示清理本会话所有人
 STOP_ALL_WORDS = ("所有人", "全部人", "全部成员", "所有成员", "全群", "整群",
@@ -2907,8 +2909,23 @@ def _parse_stop(t):
 
 # ----------------------------- 指令解析 -----------------------------
 def parse_ws_command(text):
-    """只做解析，不含任何 ctx / 发送逻辑（与 qq_common 解耦）。"""
+    """只做解析，不含任何 ctx / 发送逻辑（与 qq_common 解耦）。
+
+    末尾独立的「群」字（前面要有空格）= 本次回复不 @ 发起人；无全量消息权限的群里
+    靠 @ 才收得到消息，用这个参数让回复直接发正文。「本群」「群聊」不受影响。
+    """
     t = (text or "").strip().lstrip("/").strip().lower()
+    no_at = bool(re.search(r"\s+群$", t))
+    if no_at:
+        t = re.sub(r"\s+群$", "", t).strip()
+    cmd = _parse_ws_command_core(t)
+    if no_at and isinstance(cmd, dict):
+        cmd["no_at"] = True
+    return cmd
+
+
+def _parse_ws_command_core(t):
+    """解析主体（不含「群」参数剥离，由 parse_ws_command 统一包装）。"""
     if not t:
         return {"action": "help"}
     sw = parse_switch_command(t)
@@ -2930,6 +2947,8 @@ def parse_ws_command(text):
         return {"action": "help"}
     if t in PLAN_WORDS:
         return {"action": "plan"}
+    if t in PERM_WORDS:
+        return {"action": "perm_check"}
     # 九重天裂缝是独立一栏：必须先于裂缝判定，否则「九重天裂缝」里的「裂缝」二字
     # 会被当成普通裂缝。余下的词按遗物等级（古/前/中/后）/任务类型/地点过滤。
     rj_word = next((w for w in RAILJACK_CMD_WORDS if w in t), None)
@@ -3104,6 +3123,8 @@ HELP_TEXT = (
     "        执刑官 = 本周 Boss · 源力石 · 三个节点；沉沦之地 = 楼层与全部挑战\n"
     "        （数据来自社区中文站 todo.wf.wiki，缓存 30 分钟）\n"
     "  其它：新闻 / 全部\n"
+    "  检测权限       查本群有没有开「获取群聊信息范围」（没开只能@机器人、机器人不能主动发言）\n"
+    "  监控 <词> 群   末尾加独立的「群」字：本次回复不@你，监控指令后续推送也不@你\n"
     "  监控 <词>     在本会话开启推送（如 监控 警报 / 监控 裂缝 / 监控 平原）\n"
     "  监控（不带内容）= 查看监控状态：\n"
     "                      · 群里 @机器人 发「监控」→ 看【你自己的】监控（你订阅了哪些栏目）；\n"

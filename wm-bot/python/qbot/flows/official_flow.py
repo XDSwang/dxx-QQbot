@@ -27,6 +27,7 @@ from onebot import WSConn, client_handshake
 
 from ..actions import (
     gateway_actions,
+    group_permission_actions,
     heartbeat_actions,
     log_actions,
     reply_actions,
@@ -898,6 +899,12 @@ class OfficialBot:
             return
         c = ctx or {}
         ctx = c
+        # 群权限推断：这条消息走的是全量事件（GROUP_MESSAGE_CREATE）还是 @ 事件，
+        # 直接反映该群有没有开「获取群聊信息范围」。检测指令 / 低频提醒都读它。
+        if kind == "group" and c.get("event"):
+            group_permission_actions.record_event(
+                "group", target_id, c.get("event"), bool(c.get("at_me")))
+            group_permission_actions.save_permissions()
         # 收到时刻只记 monotonic：响应时间统一按秒算，不受系统时间调整影响，
         # 服务端流程日志与用户端消息显示同一个单位，便于逐条对照。
         c.setdefault("recv_monotonic", time.monotonic())
@@ -1475,6 +1482,12 @@ def run_official_bot():
     saved_a = ws_monitor.load_at_users()
     if saved_a:
         print(f"[official] 已恢复 {saved_a} 个会话的监控发起人", file=sys.stderr)
+    # 恢复群权限判定与「群」参数（不@）订阅标记：重启后低频提醒照旧按权限发
+    saved_perm = group_permission_actions.load_permissions()
+    saved_noat = group_permission_actions.load_no_at()
+    if saved_perm or saved_noat:
+        print(f"[official] 已恢复 {saved_perm} 个群权限判定 / {saved_noat} 个不@订阅标记",
+              file=sys.stderr)
     # 恢复成员级订阅：群里「停止监控」只撤自己，「停止全部监控」才清全群
     saved_s = ws_monitor.load_subs()
     if saved_s:

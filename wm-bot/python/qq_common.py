@@ -23,6 +23,7 @@ import ws_monitor
 import drops
 import weekly
 import config as bot_config
+from qbot.actions import group_permission_actions as gp
 
 HERE = Path(__file__).resolve().parent
 # 群白名单文件：每行一个群号 / 群 OpenID（# 开头为注释，行内 # 后为备注）。
@@ -958,6 +959,26 @@ def handle_ws(text, ctx=None, force_image=False, force_text=False):
     """世界状态指令的统一入口：查询 / 监控 / 开关 / 停止监控 / 帮助。"""
     cmd = worldstate.parse_ws_command(text)
     action = cmd.get("action")
+    # 「群」参数：本次回复不 @ 发起人，交给 reply_at_tag 读取 ctx.no_at
+    if cmd.get("no_at") and isinstance(ctx, dict):
+        ctx["no_at"] = True
+    if action == "perm_check":
+        ch, tid = _ctx_ids(ctx)
+        if ch != "group":
+            return finalize("权限检测只对群会话有效（私聊本来就能收到消息）。", ctx,
+                            force_image=force_image, force_text=force_text,
+                            attach=False, title="星际战甲 · 群权限检测")
+        opened = gp.is_open(ch, tid)
+        if opened:
+            msg = ("✅ 本群已开启「获取群聊信息范围」：机器人能收到群内普通消息，"
+                   "也支持主动发言；低频栏目推送不会附开启提醒。\n"
+                   "如需重新判定，请在群里发一条不 @ 机器人的普通消息。")
+        else:
+            msg = ("❌ 本群未开启「获取群聊信息范围」：目前只有 @机器人 的消息能被收到，"
+                   "机器人也无法主动发言。\n" + gp.PERMISSION_REMINDER +
+                   "\n开启后请在群里发一条不 @ 机器人的普通消息，我再重新判定。")
+        return finalize(msg, ctx, force_image=force_image, force_text=force_text,
+                        attach=False, title="星际战甲 · 群权限检测")
     if action == "switch_status":
         ch, tid = _ctx_ids(ctx)
         return finalize(ws_monitor.switch_status_text(ch, tid), ctx,
@@ -1079,6 +1100,10 @@ def handle_ws(text, ctx=None, force_image=False, force_text=False):
         repeat = ws_monitor.already_subscribed_types(ch, tid, cmd["types"])
         ws_monitor.start_monitor(ch, tid, set(cmd["types"]), filters=filters,
                                  at_user=at_user)
+        # 「群」参数：本监控指令后续推送也不 @ 发起人，记入订阅标记并存盘。
+        if cmd.get("no_at") and at_user:
+            gp.mark_no_at(ch, tid, cmd["types"], at_user)
+            gp.save_no_at()
         names = "、".join(worldstate.TYPES[t][0] for t in cmd["types"] if t in worldstate.TYPES)
         # 重复监控：如实说明已订阅，并带上当前任务信息，别再误说「已开始监控」
         if repeat:
