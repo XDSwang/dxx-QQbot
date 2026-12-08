@@ -120,6 +120,36 @@ class TestParse(unittest.TestCase):
         from qbot.actions import luper_actions as la
         self.assertIsNotNone(la.luper_actions_build_payload(parsed))
 
+    def test_lost_minus_sign_repaired_when_all_positive(self):
+        # 真机 2026-12-08 15:07 那张：原图「-79.8% 弹药最大值」被 OCR 读成
+        # 「79.8%弹药最大值」（负号丢失），解析层按 value>=0 判正 → 4 条全正，
+        # luper 按「2~3 正、最多 1 负」拒评且不给 range，品质/区间全丢。
+        raw = "\n".join([
+            "原子矿融炮 Sati-visitis", "+143.6%多重射击", "+100.3%暴击伤害",
+            "+261.3%伤害", "79.8%弹药最大值", "段位8",
+        ])
+        parsed = actions.riven_actions_parse_text(raw)
+        self.assertTrue(all(s["positive"] for s in parsed["stats"]))
+        self.assertTrue(actions.riven_actions_repair_lost_minus(parsed))
+        ammo = [s for s in parsed["stats"] if s["name"] == "弹药最大值"][0]
+        self.assertEqual(ammo["value"], -79.8)
+        self.assertFalse(ammo["positive"])
+        self.assertEqual(sum(1 for s in parsed["stats"] if s["positive"]), 3)
+
+    def test_lost_minus_not_repaired_when_explicit_negative_exists(self):
+        # 已有明确负号时不翻，避免误伤（负号本就读出，OCR 丢的是别的符号）。
+        parsed = actions.riven_actions_parse_text(
+            "武器\n+90%伤害\n79.8%弹药最大值\n-41%装填速度")
+        self.assertFalse(actions.riven_actions_repair_lost_minus(parsed))
+        ammo = [s for s in parsed["stats"] if s["name"] == "弹药最大值"][0]
+        self.assertTrue(ammo["positive"])
+
+    def test_lost_minus_not_repaired_when_multiple_missing(self):
+        # 多条符号丢失时判据不足，不动，避免误伤手打文本。
+        parsed = actions.riven_actions_parse_text(
+            "武器\n90%伤害\n79.8%弹药最大值\n50%暴击几率")
+        self.assertFalse(actions.riven_actions_repair_lost_minus(parsed))
+
     def test_multiplier_line(self):
         parsed = actions.riven_actions_parse_text("兰卡\nx0.59 对 Corpus 的伤害")
         self.assertEqual(len(parsed["stats"]), 1)

@@ -152,9 +152,12 @@ def riven_actions_parse_text(raw_text):
             slug = riven_common.riven_common_normalize_attr(attr_text)
             # 倍率写法 x<1 是减益（如伤害×0.59），x>1 是增益；普通 +- 写法按符号判。
             positive = (value >= 1.0) if is_multiplier else (value >= 0)
+            # 记录原行是否有明确正负号：OCR 常把负号读丢（如「-79.8%」读成
+            # 「79.8%」），无符号时上面按 value>=0 判正，下游需据此推断修复。
+            sign_explicit = bool(re.match(r"^[+\-]", value_text))
             stats.append({
                 "name": attr_text, "slug": slug, "value": value,
-                "positive": positive,
+                "positive": positive, "sign_explicit": sign_explicit,
             })
     # 卡面首行常是「中文名 + 英文前后缀」（如「斯特朗 Crita-hexacan」），
     # 取纯中文段给下游做中英武器名映射（wfm 拍卖用英文 slug）。
@@ -164,6 +167,32 @@ def riven_actions_parse_text(raw_text):
         if mzh:
             weapon_zh = mzh.group(0)
     return {"weapon": weapon, "weapon_zh": weapon_zh, "stats": stats, "raw": raw_text}
+
+
+def riven_actions_repair_lost_minus(parsed):
+    """作用：修复 OCR 把负面词条负号读丢导致的「全正」误判。
+
+    参数：parsed = riven_actions_parse_text 的结果（会被原地修改 stats 的 value /
+          positive / sign_explicit）。
+    返回：bool，True 表示确实翻负了一条（调用方据此重算评分/请求）。
+    副作用：原地修改传入 dict 的 stats。
+    说明：紫卡必有至少一条负面词条；OCR 常把「-79.8%弹药最大值」读成「79.8%」，
+          解析层按 value>=0 判正，导致 4 条全正 —— luper 规则是「2~3 正、最多 1 负」，
+          全正会被拒评且连 range 都不给，品质/区间全丢。判据保守：仅当没有任何明确
+          负号、且恰好一条词条符号丢失（sign_explicit=False）时，才把那一条翻负；
+          多条丢失或本就有明确负号都不动，避免误伤手打文本 / 读错的正常词条。
+    """
+    stats = parsed.get("stats") or []
+    if any(not st.get("positive", True) for st in stats):
+        return False
+    missing = [st for st in stats if not st.get("sign_explicit", True)]
+    if len(missing) != 1:
+        return False
+    st = missing[0]
+    st["value"] = -abs(st.get("value", 0))
+    st["positive"] = False
+    st["sign_explicit"] = True
+    return True
 
 
 def riven_actions_build_encoding(parsed, weapon_slug):

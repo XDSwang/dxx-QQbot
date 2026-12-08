@@ -101,6 +101,10 @@ def riven_flow_analyze(ctx, text, image_url=None):
         return ("没读出紫卡词条。请发图片，或按这种格式发文字：\n"
                 "武器名\n+93.8% 触发几率\n+110.1% 暴击几率\n+122.8% 多重射击\n-59% 对 Corpus 的伤害\n"
                 "（攻击范围 / 穿透用米：+1.5m 攻击范围；连击持续时间用秒：+12秒 连击持续时间）")
+    # 图片 OCR 才修负号：紫卡必有负面词条，OCR 读丢负号会让全部词条判正、luper
+    # 按「最多 1 负」拒评且不给区间；手打文本尊重用户原符号，不做推断。
+    if image_url:
+        riven_actions.riven_actions_repair_lost_minus(parsed)
     weapon = parsed.get("weapon") or "未识别武器"
     weapon_slug = _resolve_weapon_slug(parsed)
     weapon_category = luper_ref_common.luper_ref_common_weapon_category(
