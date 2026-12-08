@@ -30,6 +30,19 @@ def riven_actions_download_image(image_url, seq=None):
     return dest
 
 
+def riven_actions_strip_ocr_prefix(text):
+    """作用：剥掉 OCR 把卡面图标误读成词条行首的 1~2 位数字噪声。
+
+    参数：text = 单行 OCR 文本（如「6+180.3%暴击几率」）。
+    返回：剥掉前缀后的文本；不符合「1~2 位数字紧跟 +、-、x、× 再加数字」形态时原样返回。
+    副作用：无（纯字符串处理）。
+    说明：卡面词条前的锁 / 元素图标常被 OCR 读成「6」这类单个数字，
+          剥掉后整行才能被 riven_actions_parse_text 的词条正则识别，避免整条词条丢失。
+    """
+    m = re.match(r"^\d{1,2}([+\-x×]\s*[\d.]+.*)$", text or "")
+    return m.group(1) if m else text
+
+
 def riven_actions_parse_text(raw_text):
     """作用：从 OCR/用户文本里解析出武器名（含紫卡前后缀）与词条数值（结构化）。
 
@@ -69,7 +82,10 @@ def riven_actions_parse_text(raw_text):
         r"^([+\-x×]?\s*[\d.]+)\s*(?:%|m|M|米|秒|√|·|×|x|[.\s]|\d{1,2})*([\u4e00-\u9fff][^\n]*)$")
     stats = []
     for ln in lines:
-        m = stat_re.match(ln)
+        # 图标被 OCR 读成行首数字（如「6+180.3%暴击几率」）时先剥掉，
+        # 否则词条整行不匹配正则、暴击等词条会无声消失；武器名判定仍用原始行。
+        stat_line = riven_actions_strip_ocr_prefix(ln)
+        m = stat_re.match(stat_line)
         if weapon is None:
             # 武器名候选必须含中文或至少 2 个连续英文字母；纯数字/符号行（如 OCR
             # 噪声「18-」）跳过，否则会占住武器名位置，真名反而显示不出来。

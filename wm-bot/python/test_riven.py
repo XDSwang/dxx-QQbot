@@ -44,6 +44,19 @@ class TestParse(unittest.TestCase):
         self.assertEqual(parsed["weapon"], "斯特朗 Crita-hexacan")
         self.assertEqual(parsed["weapon_zh"], "斯特朗")
 
+    def test_icon_ocr_prefix_on_stat_line(self):
+        # 真机 2026-12-08 OCR：卡面锁图标被读成「6」，整行变成「6+180.3%暴击几率」。
+        # 前缀必须剥掉，否则暴击词条整行丢失（用户反馈「暴击没有」）。
+        raw = "\n".join([
+            "原子矿融炮 Geli-", "critacan", "+127.3%多重射击",
+            "6+180.3%暴击几率", "+109%本冰冻伤害", "-84.1%弹药最大值", "段位8",
+        ])
+        parsed = actions.riven_actions_parse_text(raw)
+        self.assertEqual(len(parsed["stats"]), 4)
+        crit = [s for s in parsed["stats"] if s["slug"] == "critical_chance"]
+        self.assertEqual(len(crit), 1)
+        self.assertAlmostEqual(crit[0]["value"], 180.3)
+
     def test_multiplier_line(self):
         parsed = actions.riven_actions_parse_text("兰卡\nx0.59 对 Corpus 的伤害")
         self.assertEqual(len(parsed["stats"]), 1)
