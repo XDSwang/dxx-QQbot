@@ -37,7 +37,7 @@ def luper_actions_build_payload(parsed, weapon_en=None):
 def luper_actions_render(result, our_score, weapon_category=None):
     """作用：把 luper 评级 API 返回渲染成可发送的中文评级文本（替代我们的评分行）。
 
-    参数：result = luper evaluate 返回的 dict（可能带 cache_date/cache_stale）；
+    参数：result = luper evaluate 返回的 dict（可能带 cache_version/cache_stale）；
           our_score = 我们自己的评分 dict（取 rank/score 兜底展示）；
           weapon_category = 武器类型，近战用「攻击速度」、枪械用「射速」。
     返回：dict，含 score(luper 数值品质或 our_score 兜底)、rank、lines(list[str])。
@@ -60,10 +60,10 @@ def luper_actions_render(result, our_score, weapon_category=None):
         if len(rng) == 2:
             tail += f"，区间 {rng[0]:.1f}~{rng[1]:.1f}"
         lines.append(f"{name} {value:+.1f}%{tail}")
-    cache_date = result.get("cache_date")
-    if cache_date:
-        suffix = "，数据较旧仅供参考" if result.get("cache_stale") else ""
-        lines.append(f"评级数据日期：{cache_date}（同武器同词条复用{suffix}）")
+    cache_version = result.get("cache_version")
+    if cache_version:
+        suffix = "，评分口径已更新仅供参考" if result.get("cache_stale") else ""
+        lines.append(f"评分版本：{cache_version}（同武器同词条复用{suffix}）")
     notes = result.get("notes") or []
     score = quality if isinstance(quality, (int, float)) else our_score.get("score", 0)
     rank = "S" if score >= 90 else "A" if score >= 75 else "B" if score >= 55 else "C" if score >= 35 else "D"

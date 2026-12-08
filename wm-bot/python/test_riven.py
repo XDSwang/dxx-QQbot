@@ -510,13 +510,71 @@ class TestLuperGrading(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_dir:
             cache_path = Path(tmp_dir) / "luper_eval_cache.json"
             with mock.patch.object(lc, "_EVAL_CACHE", cache_path), \
+                 mock.patch.object(lc, "luper_ref_common_score_version", return_value="riven-v1"), \
                  mock.patch.object(lc.urllib.request, "urlopen", side_effect=OSError("offline")):
                 self.assertIsNone(lc.luper_ref_common_evaluate(payload))
                 lc.luper_ref_common_eval_cache_put(payload, cached_result)
                 out = lc.luper_ref_common_evaluate(reordered)
         self.assertEqual(out["score"], 88)
-        self.assertRegex(out["cache_date"], r"\d{4}-\d{2}-\d{2}")
+        self.assertEqual(out["cache_version"], "riven-v1")
         self.assertFalse(out["cache_stale"])
+
+    def test_eval_cache_same_version_reuses_regardless_of_age(self):
+        # 版本没变就一直复用，跟缓存写了多久无关（用户明确：问题不在更新时间）。
+        import json
+        from qbot.common import luper_ref_common as lc
+        payload = {"weapon": "/Lotus/Weapons/Grineer/Pistols/HeatGun/GrnHeatGun",
+                   "rank": 8, "route": "auto", "attributes": [
+                       {"id": "multishot", "value": 127.3, "decimals": 1},
+                       {"id": "base_damage_/_melee_damage", "value": 261.3, "decimals": 1}]}
+        fresh = {"score": 95, "weapon": {"name": "原子矿融炮"}, "attributes": []}
+        resp = mock.MagicMock()
+        resp.read.return_value = json.dumps(fresh).encode("utf-8")
+        resp.__enter__.return_value = resp
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cache_path = Path(tmp_dir) / "luper_eval_cache.json"
+            with mock.patch.object(lc, "_EVAL_CACHE", cache_path), \
+                 mock.patch.object(lc, "luper_ref_common_score_version", return_value="riven-v1"):
+                lc.luper_ref_common_eval_cache_put(
+                    payload, {"score": 80, "weapon": {"name": "原子矿融炮"}, "attributes": []})
+                # 版本一致：绝不发网络请求，直接复用旧结果。
+                with mock.patch.object(lc.urllib.request, "urlopen",
+                                       side_effect=OSError("should-not-call")):
+                    reused = lc.luper_ref_common_evaluate(payload)
+                self.assertEqual(reused["score"], 80)
+                self.assertFalse(reused["cache_stale"])
+                # 版本变化：才重查，并写回新版本、新结果。
+                with mock.patch.object(lc, "luper_ref_common_score_version", return_value="riven-v2"):
+                    with mock.patch.object(lc.urllib.request, "urlopen", return_value=resp) as fetch:
+                        refetched = lc.luper_ref_common_evaluate(payload)
+                    self.assertTrue(fetch.called)
+                    self.assertEqual(refetched["score"], 95)
+                    self.assertEqual(refetched["cache_version"], "riven-v2")
+                    # 仍在新版本下再查：版本一致，复用新结果不再请求。
+                    with mock.patch.object(lc.urllib.request, "urlopen",
+                                           side_effect=OSError("should-not-call")):
+                        again = lc.luper_ref_common_evaluate(payload)
+                    self.assertEqual(again["score"], 95)
+                    self.assertFalse(again["cache_stale"])
+
+    def test_eval_cache_version_changed_fetch_fails_degrades(self):
+        # 评分版本变了要重查；重查失败才降级用旧版本结果，并标注 cache_stale。
+        from qbot.common import luper_ref_common as lc
+        payload = {"weapon": "/Lotus/Weapons/Grineer/Pistols/HeatGun/GrnHeatGun",
+                   "rank": 8, "route": "auto", "attributes": [
+                       {"id": "multishot", "value": 127.3, "decimals": 1}]}
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cache_path = Path(tmp_dir) / "luper_eval_cache.json"
+            with mock.patch.object(lc, "_EVAL_CACHE", cache_path), \
+                 mock.patch.object(lc, "luper_ref_common_score_version",
+                                   side_effect=["riven-v1", "riven-v2"]), \
+                 mock.patch.object(lc.urllib.request, "urlopen", side_effect=OSError("offline")):
+                lc.luper_ref_common_eval_cache_put(
+                    payload, {"score": 80, "weapon": {"name": "原子矿融炮"}, "attributes": []})
+                out = lc.luper_ref_common_evaluate(payload)
+        self.assertEqual(out["score"], 80)
+        self.assertEqual(out["cache_version"], "riven-v1")
+        self.assertTrue(out["cache_stale"])
 
     def test_weapon_category_lookup(self):
         from qbot.common import luper_ref_common as lc

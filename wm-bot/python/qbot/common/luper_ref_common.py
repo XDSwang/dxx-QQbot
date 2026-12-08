@@ -4,10 +4,8 @@
 作为静态快照随代码推送，放本目录 refdata/ 下避免被 data/ 排除规则跳过。
 本模块只做「参数进、返回值出」的纯能力：查映射、发请求、解析返回；不含紫卡业务判断。
 """
-import datetime
 import hashlib
 import json
-import os
 import time
 import urllib.request
 from pathlib import Path
@@ -17,8 +15,7 @@ _DATA_DIR = Path(__file__).resolve().parents[2] / "data"
 _EVAL_CACHE = _DATA_DIR / "luper_eval_cache.json"
 _EVALUATE_URL = "https://warframe.lupertool.com/api/riven-analysis/evaluate"
 _TIMEOUT = 12
-# 评级结果缓存有效期：30 天；可用环境变量覆盖。超期不是丢弃，而是标注日期后继续用。
-_EVAL_CACHE_TTL_SECONDS = int(os.environ.get("LUPER_EVAL_CACHE_TTL_SECONDS", "2592000"))
+# 缓存有效性由评分数据版本决定（版本不变就一直复用，不看时间）；fetch_at 只用于容量淘汰。
 _EVAL_CACHE_MAX_ENTRIES = 200
 
 # 我们的 slug → luper 词条 id 的特殊映射；未列出的 slug 默认与 luper id 同名（21 个直连）。
@@ -112,6 +109,19 @@ def luper_ref_common_attr_id(slug):
     return slug if slug in known else None
 
 
+def luper_ref_common_score_version():
+    """作用：取当前评分口径版本（随机本地参考数据快照更新），作为缓存有效性判据。
+
+    参数：无。
+    返回：version 字符串（如 riven-76a3e34b4fd759e2）；参考数据缺失或没版本时返回空串。
+    副作用：只读本地参考数据（进程内缓存复用）。
+    说明：luper 的 reference / evaluate 都返回同一 version，随参考数据快照一起推送。
+          版本不变说明评分口径没变，既往评分可一直复用；版本变了才需要重查接口。
+    """
+    ref = luper_ref_common_load() or {}
+    return str(ref.get("version") or "")
+
+
 def luper_ref_common_eval_cache_key(payload):
     """作用：按「武器 + 段位 + 词条集合」生成稳定缓存键，词条顺序不影响命中。
 
@@ -150,20 +160,24 @@ def luper_ref_common_eval_cache_get(payload):
     """作用：取同一武器同一词条的既往评级结果。
 
     参数：payload = luper evaluate 请求体。
-    返回：dict（result / fetched_at / stale）；没有缓存返回 None。stale=True 表示超期，
-          调用方必须标注数据日期，不得当初次结果展示。
+    返回：dict（result / fetched_at / stale）；没有缓存返回 None。stale=True 表示缓存
+          记录的评分版本与当前版本不一致（接口口径已更新），调用方需重查、并仅在重查
+          失败时降级标注复用。
     副作用：只读本地缓存文件。
     """
     entry = luper_ref_common_eval_cache_load().get(luper_ref_common_eval_cache_key(payload))
     if not isinstance(entry, dict) or not isinstance(entry.get("result"), dict):
         return None
     fetched_at = float(entry.get("fetched_at", 0))
+    version = str(entry.get("version") or "")
+    # 版本不一致（含旧缓存没记版本）才算过期；与查询时间无关。
+    stale = version != luper_ref_common_score_version()
     return {"result": entry["result"], "fetched_at": fetched_at,
-            "stale": time.time() - fetched_at > _EVAL_CACHE_TTL_SECONDS}
+            "version": version, "stale": stale}
 
 
 def luper_ref_common_eval_cache_put(payload, result):
-    """作用：把本次评级结果按武器+词条写入缓存，超上限时按时间淘汰最旧条目。
+    """作用：把本次评级结果按武器+词条写入缓存，记录当前评分版本；超上限按时间淘汰。
 
     参数：payload = luper evaluate 请求体；result = API 返回的 dict。
     返回：写入的缓存文件路径（Path）。
@@ -171,7 +185,8 @@ def luper_ref_common_eval_cache_put(payload, result):
     """
     entries = luper_ref_common_eval_cache_load()
     entries[luper_ref_common_eval_cache_key(payload)] = {
-        "fetched_at": time.time(), "result": result,
+        "fetched_at": time.time(), "version": luper_ref_common_score_version(),
+        "result": result,
     }
     if len(entries) > _EVAL_CACHE_MAX_ENTRIES:
         oldest = sorted(entries, key=lambda key: float(entries[key].get("fetched_at", 0)))
@@ -183,33 +198,32 @@ def luper_ref_common_eval_cache_put(payload, result):
     return _EVAL_CACHE
 
 
-def _luper_ref_common_with_cache_note(result, fetched_at, stale):
-    """作用：给复用结果打上数据日期标记，供展示层明确标注。
+def _luper_ref_common_with_cache_note(result, version, stale):
+    """作用：给复用结果打上评分版本标记，供展示层明确标注。
 
-    参数：result = 缓存里的评级结果；fetched_at = 缓存时间戳；stale = 是否超期。
-    返回：带 cache_date / cache_stale 字段的新 dict（不改原对象）。
+    参数：result = 缓存里的评级结果；version = 该结果对应的评分版本；stale = 版本是否已变。
+    返回：带 cache_version / cache_stale 字段的新 dict（不改原对象）。
     副作用：无。
     """
     out = dict(result)
-    out["cache_date"] = datetime.datetime.fromtimestamp(
-        fetched_at).strftime("%Y-%m-%d")
+    out["cache_version"] = version or ""
     out["cache_stale"] = bool(stale)
     return out
 
 
 def luper_ref_common_evaluate(payload):
-    """作用：取评级结果——同武器同词条先复用本地缓存，未命中才 POST luper API。
+    """作用：取评级结果——同武器同词条且评分版本未变时复用缓存，变了或未命中才重查接口。
 
     参数：payload = dict，含 weapon(luper id)/rank/attributes([{id,value,decimals}])/route。
-    返回：评级 dict；缓存命中带 cache_date（超期另带 cache_stale=True），新查也带
-          cache_date；API 失败且无缓存返回 None。
-    副作用：缓存未命中时发外网 HTTPS 请求（超时 12 秒），成功写本地缓存文件；
+    返回：评级 dict；复用结果带 cache_version / 可能 cache_stale=True，新查也带
+          cache_version；重查失败且有旧缓存则降级标注旧版本；无缓存且失败返回 None。
+    副作用：缓存未命中或版本变更时发外网 HTTPS 请求（超时 12 秒），成功写本地缓存；
             不抛异常，失败交给上层降级。
     """
     cached = luper_ref_common_eval_cache_get(payload)
     if cached and not cached["stale"]:
         return _luper_ref_common_with_cache_note(
-            cached["result"], cached["fetched_at"], False)
+            cached["result"], cached["version"], False)
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
         _EVALUATE_URL, data=body,
@@ -221,12 +235,12 @@ def luper_ref_common_evaluate(payload):
     except Exception:
         if cached:
             return _luper_ref_common_with_cache_note(
-                cached["result"], cached["fetched_at"], True)
+                cached["result"], cached["version"], True)
         return None
     if not isinstance(data, dict) or data.get("score") is None or not data.get("weapon"):
         if cached:
             return _luper_ref_common_with_cache_note(
-                cached["result"], cached["fetched_at"], True)
+                cached["result"], cached["version"], True)
         return None
     luper_ref_common_eval_cache_put(payload, data)
-    return _luper_ref_common_with_cache_note(data, time.time(), False)
+    return _luper_ref_common_with_cache_note(data, luper_ref_common_score_version(), False)
