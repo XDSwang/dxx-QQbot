@@ -254,9 +254,10 @@ def riven_actions_score(parsed, weapon_category=None):
         shown = riven_common.riven_common_slug_to_zh(slug, st["name"])
         if weapon_category is not None and slug == "fire_rate":
             shown = "攻击速度" if weapon_category == "melee" else "射速"
-        # 单位按词条走：攻击范围 / 穿透是米、连击持续时间是秒，其余按百分比。
+        # 单位按词条走：攻击范围 / 穿透是米、连击持续时间是秒、倍率类按 x 写法，其余按百分比。
         unit = riven_common.riven_common_attr_unit(slug)
-        lines.append(f"{shown} {value:+.1f}{unit} → {grade}")
+        value_text = (f"x{value:.2f}" if unit == "x" else f"{value:+.1f}{unit}")
+        lines.append(f"{shown} {value_text} → {grade}")
         if positive:
             # 正面：评级基础分 × 数值幅度系数（roll 越接近满值分越高，封顶 1.2 倍）。
             base = {"T1": 22, "T2": 15, "一般": 8, "未知": 5}.get(grade, 5)

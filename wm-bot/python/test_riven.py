@@ -544,6 +544,44 @@ class TestLuperGrading(unittest.TestCase):
         self.assertIn("攻击速度 +100.0%", melee["lines"][0])
         self.assertIn("射速 +100.0%", rifle["lines"][0])
 
+    def test_build_payload_keeps_multiply_precision(self):
+        # 倍率类词条（对 Grineer 的伤害，卡面 x1.47）数值本身两位小数，
+        # 截到一位会变成 1.5，接口算出的品质与整卡评分随之失真
+        # （实测该词条品质 14→44、整卡 46→56 分），故倍率类保留原值。
+        from qbot.actions import luper_actions as la
+        parsed = {"weapon": "原子矿融炮", "weapon_zh": "原子矿融炮", "stats": [
+            {"slug": "multishot", "value": 143.6},
+            {"slug": "damage_vs_grineer", "value": 1.47},
+        ]}
+        payload = la.luper_actions_build_payload(parsed)
+        attrs = {a["id"]: a for a in payload["attributes"]}
+        self.assertEqual(attrs["damage_vs_grineer"]["value"], 1.47)
+        self.assertEqual(attrs["damage_vs_grineer"]["decimals"], 3)
+        # 百分比类仍按一位小数发送。
+        self.assertEqual(attrs["multishot"]["value"], 143.6)
+        self.assertEqual(attrs["multishot"]["decimals"], 1)
+
+    def test_render_multiply_shows_x_not_percent(self):
+        # 倍率类不是百分比：卡面写法是 x1.47，不能显示成 +1.5%。
+        from qbot.actions import luper_actions as la
+        result = {"score": 46, "attributes": [
+            {"id": "damage_vs_grineer", "name": "对 Grineer 的伤害", "unit": "multiply",
+             "value": 1.47, "quality": 14, "range": [1.4556, 1.5569]},
+        ]}
+        out = la.luper_actions_render(result, {"score": 50, "rank": "B"})
+        self.assertIn("x1.47", out["lines"][0])
+        self.assertNotIn("%", out["lines"][0])
+        self.assertIn("品质 14", out["lines"][0])
+        # 倍率区间给三位小数，避免 1.456~1.557 截成 1.5~1.6 与数值对不上。
+        self.assertIn("区间 1.456~1.557", out["lines"][0])
+
+    def test_multiply_ref_value_uses_ratio_scale(self):
+        # 内置评分的参考满值：倍率类按 1.6 倍算，按百分比尺度的 120 会几乎不加分。
+        from qbot.common import riven_common as rc
+        self.assertEqual(rc.riven_common_attr_ref_value("damage_vs_grineer"), 1.6)
+        self.assertEqual(rc.riven_common_attr_ref_value("damage_vs_corpus"), 1.6)
+        self.assertEqual(rc.riven_common_attr_ref_value("critical_chance"), 110)
+
     def test_score_null_still_shows_quality_and_range(self):
         # 真机：luper 对超出版本范围的卡返回 score=null，但每条词条带 range。
         # 不能因 score=null 退回内置 T1 档位；要按 range 算品质、照常显示品质+区间。

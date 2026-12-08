@@ -93,6 +93,26 @@ def luper_ref_common_weapon_category(weapon_zh, weapon_en=None):
     return None
 
 
+def luper_ref_common_attr_unit(attr_id):
+    """作用：查 luper 词条的单位，用于决定数值该按几位精度发送。
+
+    参数：attr_id = luper 词条 id（如 damage_vs_grineer / critical_chance）。
+    返回：单位字符串（percent / multiply / flat / seconds / percent_hidden）；
+          参考数据里没有该词条返回 None。
+    副作用：只读本地参考数据。
+    说明：单位是精度的判据——倍率类（multiply，如「对 Grineer 的伤害」x1.47）
+          数值本身就是两位小数，截到一位会把 1.47 变成 1.5，接口按新区间位置
+          算出的品质与整卡评分随之失真；百分比类截到一位无损。
+    """
+    if not attr_id:
+        return None
+    ref = luper_ref_common_load() or {}
+    for a in (ref.get("attributes") or []):
+        if a.get("id") == attr_id:
+            return a.get("unit")
+    return None
+
+
 def luper_ref_common_attr_id(slug):
     """作用：把我们的词条 slug 翻成 luper 词条 id。
 

@@ -63,6 +63,7 @@ _TIER_GOOD_NEGATIVE = {"zoom", "impact_damage", "puncture_damage"}
 # 各词条紫卡的参考满值（约社区 roll 上限，用于按数值幅度打分；未知词条回退 100）。
 # 不同词条满值差异大（触发几率≈100、多重≈180），统一按 100 会高估触发、低估多重。
 # 攻击范围 / 穿透 的卡面数值单位是「米」而非百分比（满 roll 约 1.6m / 2.4m），按 100 会几乎不加分。
+# 对某族伤害 是「倍率」写法（卡面 x1.47，满 roll 约 1.6 倍），按百分比尺度的 120 会几乎不加分。
 _ATTR_REF_VALUE = {
     "critical_chance": 110, "critical_damage": 160, "status_chance": 100,
     "status_duration": 100, "multishot": 180, "base_damage": 165,
@@ -70,8 +71,8 @@ _ATTR_REF_VALUE = {
     "magazine_capacity": 120, "punch_through": 2.4, "range": 1.6,
     "heat_damage": 180, "cold_damage": 180, "toxin_damage": 180,
     "electric_damage": 180, "impact_damage": 180, "puncture_damage": 180,
-    "slash_damage": 180, "damage_vs_corpus": 120, "damage_vs_grineer": 120,
-    "damage_vs_infested": 120, "zoom": 100, "recoil": 100,
+    "slash_damage": 180, "damage_vs_corpus": 1.6, "damage_vs_grineer": 1.6,
+    "damage_vs_infested": 1.6, "zoom": 100, "recoil": 100,
 }
 
 # 卡面数值单位：攻击范围 / 穿透按「米」，连击持续时间按「秒」，其余按百分比。
@@ -189,12 +190,22 @@ def riven_common_attr_ref_value(slug):
 
 
 def riven_common_attr_unit(slug):
-    """作用：取词条在卡面上的数值单位，供展示拼接（攻击范围按米、连击持续时间按秒）。
+    """作用：取词条在卡面上的数值单位，供展示拼接（攻击范围按米、连击持续时间按秒、倍率类按 x）。
 
     参数：slug = wfm 词条 slug。
-    返回：单位串——「 m」/「 秒」带前导空格，其余按百分比返回「%」；未知 slug 回退「%」。
+    返回：单位串——「 m」/「 秒」带前导空格、「x」表示倍率写法、其余按百分比返回「%」；
+          未知 slug 回退「%」。
+    副作用：读本地词库缓存文件（接口词库优先，内置表兜底）。
+    说明：对某族伤害是倍率写法（卡面 x1.47），单位不是百分比；接口词库的 unit 字段
+          已给出 multiply，据此判定，避免把 x1.47 展示成 +1.5%。
     """
-    return _ATTR_UNIT.get(slug, "%")
+    if slug in _ATTR_UNIT:
+        return _ATTR_UNIT[slug]
+    _, slug_meta = riven_common_load_attrs(include_stale=True)
+    unit = (slug_meta or {}).get(slug, {}).get("unit", "")
+    if unit == "multiply":
+        return "x"
+    return "%"
 
 
 def riven_common_slug_to_zh(slug, fallback=None):
