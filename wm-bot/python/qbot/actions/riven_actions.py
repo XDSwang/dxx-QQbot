@@ -78,6 +78,26 @@ def riven_actions_clean_ocr_stat_line(text):
     return s
 
 
+def riven_actions_weapon_zh_known(zh):
+    """作用：判断中文武器名能否翻成英文（词库命中），用于多候选武器名行择优。
+
+    参数：zh = 纯中文武器名段（≥2 连续中文）。
+    返回：bool，词库能翻出英文 True；未收录 / 词库模块不可用 False。
+    副作用：无（只读本地 i18n 词库缓存，不发网络请求）。
+    说明：卡面图标可能被 OCR 读成含 ≥2 中文的其他行（如「锁定」），按出现顺序
+          会排在真武器名前面、抢占武器名位；真武器名的中文段几乎都在词库，
+          噪声词（锁定/多重/暴击等图标词）不是武器名，用词库择优可跳过噪声。
+    """
+    try:
+        import wm
+    except Exception:
+        return False
+    try:
+        return bool(wm.translate_zh_to_en(zh))
+    except Exception:
+        return False
+
+
 def riven_actions_looks_like_weapon_name(text):
     """作用：判断一行 OCR 文本是否像紫卡武器名，用于跳过行首图标/编号噪声。
 
@@ -98,13 +118,14 @@ def riven_actions_parse_text(raw_text):
     词条按结构判定（不依赖词库）：符号(+/-/x，可省)+数字+分隔符(%/单位/噪声)+中文名，
     如 `+93.8% 触发几率`、`+2.3攻击范围`（OCR 漏单位）、`x0.59 对 Corpus 的伤害`。
     slug 认不出时为 None 仍保留词条（用 OCR 原文展示、给默认评分），绝不因词库丢弃。
-    武器名两级候选：优先取首个含 ≥2 连续中文的行（中文客户端卡面武器名必含中文），
-    无中文候选才回退首个 ≥2 连续字母行（顶部图标噪声如「wP」只能当回退）；
-    「段位N」行不算武器名；`-` 结尾断裂紫卡名与下一行短 ASCII 续行合并
+    武器名多候选择优：收集所有含 ≥2 连续中文的行，按「词库能翻成英文 > 首个中文
+    候选 > 首个 ≥2 字母行」择优（图标噪声「锁定」「wP」翻不出英文会被跳过）；
+    「段位」行不算武器名；`-` 结尾断裂紫卡名与下一行短 ASCII 续行合并
     （如「托里德Crita-」+「caritis」）。
 
     参数：raw_text = 原始文本（紫卡卡面文字或手打词条）。
-    返回：dict，含 weapon(str)、weapon_zh(str)、stats(list[{name,slug,value,positive}])；
+    返回：dict，含 weapon(str)、weapon_zh(str)、weapon_candidates(list[str]，供
+          下游 slug 解析逐个兜底)、stats(list[{name,slug,value,positive}])；
           解析不到 weapon 为 None。
     """
     raw_lines = [ln.strip() for ln in (raw_text or "").splitlines() if ln.strip()]
@@ -122,11 +143,13 @@ def riven_actions_parse_text(raw_text):
             lines.append(cur)
             i += 1
     # 卡面第一行通常是「武器名 + 紫卡前缀后缀」，如「斯特朗 Crita-hexacan」。
-    # 武器名分两级候选：优先取含 ≥2 连续中文的行（中文客户端卡面武器名必含中文，
-    # 如「原子矿融炮 Sati」）；顶部图标噪声可能被 OCR 读成 2 个字母（如「wP」），
-    # 满足 ≥2 字母却不是武器名，只能当回退候选——有中文候选绝不选 ASCII 噪声。
-    # 「段位N」虽含中文但不是武器名，显式排除。词条行（结构匹配）不占武器名位。
-    weapon_zh_candidate = None
+    # 武器名多候选收集：所有含 ≥2 连续中文的行按顺序入 zh 候选（中文客户端卡面
+    # 武器名必含中文），首个 ≥2 字母行入 ASCII 回退候选。图标噪声可能读成
+    # ≥2 中文（如「锁定」）或 2 个字母（如「wP」）排在真名前面，所以最后按
+    # 「词库能翻成英文的中文候选 > 首个中文候选 > ASCII 回退」择优，噪声词
+    # （锁定/多重等图标词）不是武器名、词库翻不出，会被自动跳过。
+    # 「段位」行（带或不带数字）不算武器名，显式排除。词条行（结构匹配）不占候选位。
+    weapon_zh_candidates = []
     weapon_ascii_candidate = None
     # 词条按「结构」判定，不依赖词库：符号(+/-/x/×，可省) + 数字 + 分隔符
     # (% / 单位 m·米·秒 / OCR 噪声 √· / 空白 / 1~2 位 OCR 杂数字) + 中文词条名。
@@ -145,15 +168,15 @@ def riven_actions_parse_text(raw_text):
         m = stat_re.match(stat_line)
         if m:
             pass
-        elif re.match(r"^段位\s*\d", ln):
-            # 段位行（如「段位8」）不是武器名，跳过不占候选位。
+        elif re.match(r"^段位", ln):
+            # 段位行（如「段位8」「段位十一」）不是武器名，跳过不占候选位。
             continue
-        elif riven_actions_looks_like_weapon_name(ln):
-            if re.search(r"[\u4e00-\u9fff]{2,}", ln):
-                if weapon_zh_candidate is None:
-                    weapon_zh_candidate = ln
-            elif weapon_ascii_candidate is None:
-                weapon_ascii_candidate = ln
+        elif re.search(r"[\u4e00-\u9fff]{2,}", ln):
+            weapon_zh_candidates.append(ln)
+            continue
+        elif (riven_actions_looks_like_weapon_name(ln)
+              and weapon_ascii_candidate is None):
+            weapon_ascii_candidate = ln
             continue
         else:
             continue
@@ -174,8 +197,18 @@ def riven_actions_parse_text(raw_text):
             "name": attr_text, "slug": slug, "value": value,
             "positive": positive, "sign_explicit": sign_explicit,
         })
-    # 两级候选合成最终武器名：中文候选优先（真武器名），无才回退 ASCII 候选。
-    weapon = weapon_zh_candidate or weapon_ascii_candidate
+    # 多候选择优：词库能翻成英文的中文候选优先（真武器名），其次首个中文候选
+    # （新武器未收录词库也不能丢），最后 ASCII 回退候选（纯噪声形态）。
+    weapon = None
+    for cand in weapon_zh_candidates:
+        mzh = re.search(r"[\u4e00-\u9fff]{2,}", cand)
+        if mzh and riven_actions_weapon_zh_known(mzh.group(0)):
+            weapon = cand
+            break
+    if weapon is None and weapon_zh_candidates:
+        weapon = weapon_zh_candidates[0]
+    if weapon is None:
+        weapon = weapon_ascii_candidate
     # 卡面首行常是「中文名 + 英文前后缀」（如「斯特朗 Crita-hexacan」），
     # 取纯中文段给下游做中英武器名映射（wfm 拍卖用英文 slug）。
     weapon_zh = None
@@ -183,7 +216,10 @@ def riven_actions_parse_text(raw_text):
         mzh = re.search(r"[\u4e00-\u9fff]{2,}", weapon)
         if mzh:
             weapon_zh = mzh.group(0)
-    return {"weapon": weapon, "weapon_zh": weapon_zh, "stats": stats, "raw": raw_text}
+    return {"weapon": weapon, "weapon_zh": weapon_zh,
+            "weapon_candidates": weapon_zh_candidates + ([weapon_ascii_candidate]
+                                                         if weapon_ascii_candidate else []),
+            "stats": stats, "raw": raw_text}
 
 
 def riven_actions_repair_lost_minus(parsed):

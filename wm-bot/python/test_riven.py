@@ -164,6 +164,34 @@ class TestParse(unittest.TestCase):
         self.assertEqual(parsed2["weapon"], "wP")
         self.assertIsNone(parsed2["weapon_zh"])
 
+    def test_chinese_icon_noise_not_preferred_over_vocab_weapon(self):
+        # 图标可能被 OCR 读成 ≥2 中文（如「锁定」），排在真名前面会抢占武器名位。
+        # 修法：多候选按「词库能翻成英文 > 首个中文候选」择优，「锁定」翻不出
+        # 英文被跳过，真名「原子矿融炮」词库命中胜出。
+        raw = "\n".join([
+            "锁定", "原子矿融炮 Sati", "critatox",
+            "+143.6%多重射击", "+102.4%毒素伤害", "+178.6%暴击几率",
+            "-85.2%触发时间", "段位8",
+        ])
+        parsed = actions.riven_actions_parse_text(raw)
+        self.assertEqual(parsed["weapon_zh"], "原子矿融炮")
+        self.assertEqual(len(parsed["stats"]), 4)
+        from qbot.actions import luper_actions as la
+        self.assertIsNotNone(la.luper_actions_build_payload(parsed))
+
+    def test_rank_line_without_digit_excluded_and_candidates_returned(self):
+        # 「段位十一」（无数字）也要排除；解析层要返回 weapon_candidates 供
+        # flow 的 slug 解析逐个兜底。
+        parsed = actions.riven_actions_parse_text("段位十一\n原子矿融炮\n+93.8%触发几率")
+        self.assertEqual(parsed["weapon_zh"], "原子矿融炮")
+        self.assertIn("原子矿融炮", parsed["weapon_candidates"])
+
+    def test_unknown_weapon_keeps_first_chinese_candidate(self):
+        # 词库未收录的新武器不能丢：没有候选能翻出英文时保留首个中文候选。
+        parsed = actions.riven_actions_parse_text("新武器名 xyz\n+93.8%触发几率\n-59%装填速度")
+        self.assertEqual(parsed["weapon"], "新武器名 xyz")
+        self.assertEqual(parsed["weapon_zh"], "新武器名")
+
     def test_lost_minus_sign_repaired_when_all_positive(self):
         # 真机 2026-12-08 15:07 那张：原图「-79.8% 弹药最大值」被 OCR 读成
         # 「79.8%弹药最大值」（负号丢失），解析层按 value>=0 判正 → 4 条全正，

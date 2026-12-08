@@ -29,10 +29,15 @@ def _ocr_image_to_text(img_path):
 def _resolve_weapon_slug(parsed):
     """把解析出的武器名翻成 wfm 英文 slug（组合层借用 wm 的中英词库能力）。
 
+    依次尝试 weapon_zh / weapon / weapon_candidates（解析层收集的全部武器名
+    候选行）：图标噪声（如「锁定」「wP」）翻不出英文会被自动跳过，真名靠后也能兜住。
+
     参数：parsed = riven_actions_parse_text 的结果。
     返回：英文 slug 字符串或 None。
     """
-    for candidate in (parsed.get("weapon_zh"), parsed.get("weapon")):
+    candidates = [parsed.get("weapon_zh"), parsed.get("weapon")]
+    candidates.extend(parsed.get("weapon_candidates") or [])
+    for candidate in candidates:
         if not candidate:
             continue
         try:
