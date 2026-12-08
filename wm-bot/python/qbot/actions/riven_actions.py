@@ -77,14 +77,28 @@ def riven_actions_clean_ocr_stat_line(text):
     return s
 
 
+def riven_actions_looks_like_weapon_name(text):
+    """作用：判断一行 OCR 文本是否像紫卡武器名，用于跳过行首图标/编号噪声。
+
+    参数：text = 单行已 strip 的 OCR 文本。
+    返回：True 表示含 ≥2 连续中文或 ≥2 连续英文字母；否则 False。
+    副作用：无（纯字符串判断）。
+    说明：卡面顶部单字噪声（OCR 读出的「容」「海」「y」等）不能占住武器名位，
+          否则真名（如「原子矿融炮」）永远解析不到、评级请求为 None；真正武器名
+          至少 2 字/2 字母，故用连续性长度判定而非「任意中文/字母」。
+    """
+    return bool(re.search(r"[\u4e00-\u9fff]{2,}", text)
+                or re.search(r"[A-Za-z]{2,}", text))
+
+
 def riven_actions_parse_text(raw_text):
     """作用：从 OCR/用户文本里解析出武器名（含紫卡前后缀）与词条数值（结构化）。
 
     词条按结构判定（不依赖词库）：符号(+/-/x，可省)+数字+分隔符(%/单位/噪声)+中文名，
     如 `+93.8% 触发几率`、`+2.3攻击范围`（OCR 漏单位）、`x0.59 对 Corpus 的伤害`。
     slug 认不出时为 None 仍保留词条（用 OCR 原文展示、给默认评分），绝不因词库丢弃。
-    武器名取首行含中文/连续字母的行（跳过纯数字 OCR 噪声），并把 `-` 结尾的
-    断裂紫卡名与下一行短 ASCII 续行合并（如「托里德Crita-」+「caritis」）。
+    武器名取首行含 ≥2 连续中文/≥2 连续字母的行（跳过纯数字与单字 OCR 噪声），
+    并把 `-` 结尾的断裂紫卡名与下一行短 ASCII 续行合并（如「托里德Crita-」+「caritis」）。
 
     参数：raw_text = 原始文本（紫卡卡面文字或手打词条）。
     返回：dict，含 weapon(str)、weapon_zh(str)、stats(list[{name,slug,value,positive}])；
@@ -121,11 +135,10 @@ def riven_actions_parse_text(raw_text):
         stat_line = riven_actions_clean_ocr_stat_line(ln)
         m = stat_re.match(stat_line)
         if weapon is None:
-            # 武器名候选必须含中文或至少 2 个连续英文字母；纯数字/符号行（如 OCR
-            # 噪声「18-」）跳过，否则会占住武器名位置，真名反而显示不出来。
-            looks_like_name = bool(re.search(r"[\u4e00-\u9fff]", ln)
-                                   or re.search(r"[A-Za-z]{2,}", ln))
-            if looks_like_name and not m:
+            # 武器名候选必须含 ≥2 连续中文或 ≥2 连续英文字母；纯数字/符号行与
+            # 单字噪声（如 OCR 把图标读成「容」「海」）跳过，否则会占住武器名位置，
+            # 真名（如「原子矿融炮」）反而显示不出来、评级请求为 None。
+            if riven_actions_looks_like_weapon_name(ln) and not m:
                 weapon = ln
                 continue
         if m:

@@ -104,6 +104,22 @@ class TestParse(unittest.TestCase):
         self.assertAlmostEqual(by_slug["status_chance"][0]["value"], 66.6)
         self.assertEqual(parsed["weapon"], "原子矿融炮 Geli-critacan")
 
+    def test_single_char_ocr_noise_not_weapon(self):
+        # 真机 2026-12-08 12:21 那张：OCR 首行把图标读成单字「容」，真名在第三行
+        # 「原子矿融炮 Geli-」。单字噪声不能占住武器名位，否则 weapon_zh 为 None、
+        # 评级请求构造失败、射速/伤害那张卡吃不到评级。
+        raw = "\n".join([
+            "容", "18", "原子矿融炮 Geli-", "visidra",
+            "+83.7%射速", "+109.8%本冰冻伤害", "θ+261.3%伤害",
+            "-87.9%触发时间", "段位8",
+        ])
+        parsed = actions.riven_actions_parse_text(raw)
+        self.assertEqual(parsed["weapon"], "原子矿融炮 Geli-visidra")
+        self.assertEqual(parsed["weapon_zh"], "原子矿融炮")
+        self.assertEqual(len(parsed["stats"]), 4)
+        from qbot.actions import luper_actions as la
+        self.assertIsNotNone(la.luper_actions_build_payload(parsed))
+
     def test_multiplier_line(self):
         parsed = actions.riven_actions_parse_text("兰卡\nx0.59 对 Corpus 的伤害")
         self.assertEqual(len(parsed["stats"]), 1)
