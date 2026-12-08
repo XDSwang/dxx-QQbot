@@ -82,6 +82,24 @@ class TestParse(unittest.TestCase):
         self.assertAlmostEqual(by_slug["base_damage"][0]["value"], 155.1)
         self.assertAlmostEqual(parsed["stats"][4]["value"], -86.6)
 
+    def test_icon_ocr_at_sign_between_value_and_attr(self):
+        # 卡面图标被 OCR 读成 @、夹在数值与词条名之间（2026-12-08 15:46 真卡
+        # 「+102.4%@毒素伤害」），@ 不在分隔符集时整条无声消失。
+        raw = "\n".join([
+            "原子矿融炮 Sati-", "critatox",
+            "0+143.6%多重射击", "+102.4%@毒素伤害",
+            "+178.6%暴击几率", "-85.2%触发时间", "段位8",
+        ])
+        parsed = actions.riven_actions_parse_text(raw)
+        names = [s["name"] for s in parsed["stats"]]
+        self.assertIn("毒素伤害", names)
+        by_name = {s["name"]: s for s in parsed["stats"]}
+        self.assertAlmostEqual(by_name["毒素伤害"]["value"], 102.4)
+        self.assertTrue(by_name["毒素伤害"]["positive"])
+        self.assertEqual(len(parsed["stats"]), 4)
+        # 邮箱样式等非词条行不受 @ 分隔符影响。
+        self.assertEqual(actions.riven_actions_parse_text("武器名\nfoo@bar.com")["stats"], [])
+
     def test_icon_ocr_noise_at_any_position_in_stat_line(self):
         # 图标噪声不只在行首：符号后、百分号后、词条名中间、连续多重、
         # OCR 直接读出中文「锁定」都要剥掉；同一张卡的多条词条要同时生效。

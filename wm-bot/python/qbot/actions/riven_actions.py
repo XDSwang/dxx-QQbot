@@ -47,8 +47,9 @@ def riven_actions_clean_ocr_stat_line(text):
     value_runs = list(re.finditer(r"\d[\d.]*", s))
     for value_run in reversed(value_runs):
         tail = s[value_run.end():]
+        # @ 也是图标噪声常见读法（如毒素图标读成「%@毒素伤害」），与 √·× 同列。
         separator_match = re.match(
-            r"(?:%|m|M|米|秒|√|·|×|x|[.\s]|\d{1,2}|[A-Za-z]){0,10}", tail)
+            r"(?:%|m|M|米|秒|√|·|×|x|@|[.\s]|\d{1,2}|[A-Za-z]){0,10}", tail)
         separator = separator_match.group()
         attr_text = tail[len(separator):]
         if not attr_text or not re.match(r"[\u4e00-\u9fff]", attr_text):
@@ -125,9 +126,10 @@ def riven_actions_parse_text(raw_text):
     # 只要结构对就算一条，词条名认不认得出（slug 是否为 None）都不影响——新词条
     # 会越来越多，不能靠词库决定一条词条是否存在。分隔符用贪婪匹配，把「米/秒」
     # 这类中文单位也吞掉；末段 1~2 位数字专门容忍截图 OCR 把「+82.1%4电击伤害」
-    # 读多一位，否则整条被丢弃、外部评级接口只收到 2 条词条会拒评。
+    # 读多一位，否则整条被丢弃、外部评级接口只收到 2 条词条会拒评。@ 是卡面图标
+    # 的常见误读（如「+102.4%@毒素伤害」），不收进分隔符整条会无声消失。
     stat_re = re.compile(
-        r"^([+\-x×]?\s*[\d.]+)\s*(?:%|m|M|米|秒|√|·|×|x|[.\s]|\d{1,2})*([\u4e00-\u9fff][^\n]*)$")
+        r"^([+\-x×]?\s*[\d.]+)\s*(?:%|m|M|米|秒|√|·|×|x|@|[.\s]|\d{1,2})*([\u4e00-\u9fff][^\n]*)$")
     stats = []
     for ln in lines:
         # 图标 OCR 噪声可能在行首、符号后、百分号后或词条名中间，先按结构规整，
