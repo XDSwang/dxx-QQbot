@@ -44,17 +44,18 @@ def _resolve_weapon_slug(parsed):
     return None
 
 
-def _grade_with_luper(parsed, our_score, weapon_en):
+def _grade_with_luper(parsed, our_score, weapon_en, weapon_category=None):
     """作用：优先用 lupertool 外部评级，失败降级到我们自己的评分，并给出降级标记。
 
-    调度：组装请求 → 调 evaluate API → 渲染评级行；任一步失败（含映射不全、网络错、
-    API 返回不完整）就用 our_score 兜底。本层只调度，不重新实现映射/渲染。
+    调度：组装请求 → 调 evaluate（内部先查同武器同词条缓存）→ 渲染评级行；任一步失败
+    （含映射不全、网络错、API 返回不完整）就用 our_score 兜底。本层只调度，不重新实现。
 
     参数：parsed = 解析结果；our_score = riven_actions_score 的结果（降级用）；
-          weapon_en = 武器英文 slug（辅助 luper 武器 id 映射）。
+          weapon_en = 武器英文 slug（辅助 luper 武器 id 映射）；
+          weapon_category = 武器类型，供「射速 / 攻击速度」按武器类型显示。
     返回：(grade_dict, degraded) — grade_dict 含 score/rank/lines/verdict/notes；
           degraded=True 表示用了内置评级，入口需加提醒。
-    副作用：可能发外网 HTTPS 请求（luper evaluate）。
+    副作用：缓存未命中时发外网 HTTPS 请求（luper evaluate）。
     """
     try:
         payload = luper_actions.luper_actions_build_payload(parsed, weapon_en)
@@ -63,7 +64,7 @@ def _grade_with_luper(parsed, our_score, weapon_en):
         result = luper_ref_common.luper_ref_common_evaluate(payload)
         if not result:
             return our_score, True
-        grade = luper_actions.luper_actions_render(result, our_score)
+        grade = luper_actions.luper_actions_render(result, our_score, weapon_category)
         return grade, False
     except Exception:
         return our_score, True
@@ -100,11 +101,13 @@ def riven_flow_analyze(ctx, text, image_url=None):
         return ("没读出紫卡词条。请发图片，或按这种格式发文字：\n"
                 "武器名\n+93.8% 触发几率\n+110.1% 暴击几率\n+122.8% 多重射击\n-59% 对 Corpus 的伤害\n"
                 "（攻击范围 / 穿透用米：+1.5m 攻击范围；连击持续时间用秒：+12秒 连击持续时间）")
-    our_score = riven_actions.riven_actions_score(parsed)
     weapon = parsed.get("weapon") or "未识别武器"
     weapon_slug = _resolve_weapon_slug(parsed)
+    weapon_category = luper_ref_common.luper_ref_common_weapon_category(
+        parsed.get("weapon_zh"), weapon_slug)
+    our_score = riven_actions.riven_actions_score(parsed, weapon_category)
     # 评级：优先外部 luper API，失败降级内置评级并标记（入口加一行小字提醒）。
-    score, degraded = _grade_with_luper(parsed, our_score, weapon_slug)
+    score, degraded = _grade_with_luper(parsed, our_score, weapon_slug, weapon_category)
 
     # 拍卖缓存：新鲜则直接读累积池；过期才拉新批并与旧池按 id 合并写回。
     # wfm 全量接口固定 100 条且快照轮换，累积多批可覆盖更多武器；刷新失败不影响词条分析。

@@ -193,10 +193,11 @@ def riven_actions_build_encoding(parsed, weapon_slug):
     return f"https://riven.im/riven/{token}"
 
 
-def riven_actions_score(parsed):
+def riven_actions_score(parsed, weapon_category=None):
     """作用：给整张紫卡按词条组合评分（0~100）与评级（S/A/B/C/D）。
 
-    参数：parsed = riven_actions_parse_text 的结果。
+    参数：parsed = riven_actions_parse_text 的结果；
+          weapon_category = 武器类型，近战把 fire_rate 显示成「攻击速度」，枪械显示成「射速」。
     返回：dict，含 score(int)、rank(str)、lines(list[str]) 逐条评级说明。
     """
     lines = []
@@ -207,6 +208,8 @@ def riven_actions_score(parsed):
         grade = riven_common.riven_common_attr_grade(slug, positive)
         # 展示用标准中文名（反查词库），替掉 OCR 错字；反查不到沿用原文。
         shown = riven_common.riven_common_slug_to_zh(slug, st["name"])
+        if weapon_category is not None and slug == "fire_rate":
+            shown = "攻击速度" if weapon_category == "melee" else "射速"
         # 单位按词条走：攻击范围 / 穿透是米、连击持续时间是秒，其余按百分比。
         unit = riven_common.riven_common_attr_unit(slug)
         lines.append(f"{shown} {value:+.1f}{unit} → {grade}")

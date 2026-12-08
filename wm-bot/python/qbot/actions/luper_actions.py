@@ -34,10 +34,12 @@ def luper_actions_build_payload(parsed, weapon_en=None):
     return {"weapon": weapon_id, "rank": rank, "attributes": attrs, "route": "auto"}
 
 
-def luper_actions_render(result, our_score):
+def luper_actions_render(result, our_score, weapon_category=None):
     """作用：把 luper 评级 API 返回渲染成可发送的中文评级文本（替代我们的评分行）。
 
-    参数：result = luper evaluate 返回的 dict；our_score = 我们自己的评分 dict（取 rank/score 兜底展示）。
+    参数：result = luper evaluate 返回的 dict（可能带 cache_date/cache_stale）；
+          our_score = 我们自己的评分 dict（取 rank/score 兜底展示）；
+          weapon_category = 武器类型，近战用「攻击速度」、枪械用「射速」。
     返回：dict，含 score(luper 数值品质或 our_score 兜底)、rank、lines(list[str])。
     副作用：无。
     """
@@ -46,6 +48,11 @@ def luper_actions_render(result, our_score):
     lines = []
     for attr in result.get("attributes") or []:
         name = attr.get("name") or attr.get("id")
+        attr_id = attr.get("id") or ""
+        if weapon_category is not None and (
+                attr_id == "fire_rate_/_attack_speed"
+                or "射速" in str(name) or "攻击速度" in str(name)):
+            name = "攻击速度" if weapon_category == "melee" else "射速"
         value = attr.get("value", 0)
         quality_attr = attr.get("quality")
         rng = attr.get("range") or []
@@ -53,6 +60,10 @@ def luper_actions_render(result, our_score):
         if len(rng) == 2:
             tail += f"，区间 {rng[0]:.1f}~{rng[1]:.1f}"
         lines.append(f"{name} {value:+.1f}%{tail}")
+    cache_date = result.get("cache_date")
+    if cache_date:
+        suffix = "，数据较旧仅供参考" if result.get("cache_stale") else ""
+        lines.append(f"评级数据日期：{cache_date}（同武器同词条复用{suffix}）")
     notes = result.get("notes") or []
     score = quality if isinstance(quality, (int, float)) else our_score.get("score", 0)
     rank = "S" if score >= 90 else "A" if score >= 75 else "B" if score >= 55 else "C" if score >= 35 else "D"

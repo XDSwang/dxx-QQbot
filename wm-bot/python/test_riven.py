@@ -4,7 +4,10 @@
 """
 import os
 import sys
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -74,7 +77,9 @@ class TestParse(unittest.TestCase):
             by_slug.setdefault(s["slug"], []).append(s)
         self.assertAlmostEqual(by_slug["critical_chance"][0]["value"], 180.3)
         self.assertAlmostEqual(by_slug["critical_damage"][0]["value"], 147.2)
-        self.assertAlmostEqual(by_slug["damage"][0]["value"], 155.1)
+        # 「伤害」在 wfm 词库里的 slug 是 base_damage（luper 侧再映射到
+        # base_damage_/_melee_damage），旧断言写的 damage 不存在，修正断言不改业务映射。
+        self.assertAlmostEqual(by_slug["base_damage"][0]["value"], 155.1)
         self.assertAlmostEqual(parsed["stats"][4]["value"], -86.6)
 
     def test_icon_ocr_noise_at_any_position_in_stat_line(self):
@@ -104,6 +109,15 @@ class TestParse(unittest.TestCase):
         self.assertEqual(len(parsed["stats"]), 1)
         self.assertEqual(parsed["stats"][0]["value"], 0.59)
         self.assertFalse(parsed["stats"][0]["positive"])   # 倍率<1 是减益
+
+    def test_score_fire_rate_name_by_weapon_category(self):
+        # 近战叫「攻击速度」，枪械叫「射速」，同一个 fire_rate slug 按武器类型显示。
+        parsed = {"stats": [
+            {"name": "射速", "slug": "fire_rate", "value": 100, "positive": True}]}
+        melee = actions.riven_actions_score(parsed, "melee")
+        rifle = actions.riven_actions_score(parsed, "rifle")
+        self.assertIn("攻击速度", melee["lines"][0])
+        self.assertIn("射速", rifle["lines"][0])
 
     def test_ocr_typo_tolerance(self):
         # OCR 把「触发」读成「触上」也应归一化到 status_chance
@@ -454,6 +468,45 @@ class TestLuperGrading(unittest.TestCase):
         self.assertEqual(out["rank"], "S")
         self.assertIn("品质 100", out["lines"][0])
         self.assertEqual(out["verdict"], "数值接近上限")
+
+    def test_render_fire_rate_name_by_weapon_category(self):
+        from qbot.actions import luper_actions as la
+        result = {"score": 90, "attributes": [
+            {"id": "fire_rate_/_attack_speed", "name": "射速/攻击速度",
+             "value": 100, "quality": 80}]}
+        fallback = {"score": 70, "rank": "A"}
+        melee = la.luper_actions_render(result, fallback, "melee")
+        rifle = la.luper_actions_render(result, fallback, "rifle")
+        self.assertIn("攻击速度 +100.0%", melee["lines"][0])
+        self.assertIn("射速 +100.0%", rifle["lines"][0])
+
+    def test_eval_cache_reuses_same_weapon_same_stats(self):
+        from qbot.common import luper_ref_common as lc
+        payload = {"weapon": "/Lotus/Weapons/Grineer/Pistols/HeatGun/GrnHeatGun",
+                   "rank": 8, "route": "auto", "attributes": [
+                       {"id": "multishot", "value": 127.3, "decimals": 1},
+                       {"id": "base_damage_/_melee_damage", "value": 261.3, "decimals": 1}]}
+        reordered = dict(payload)
+        reordered["attributes"] = list(reversed(payload["attributes"]))
+        self.assertEqual(lc.luper_ref_common_eval_cache_key(payload),
+                         lc.luper_ref_common_eval_cache_key(reordered))
+        cached_result = {"score": 88, "weapon": {"name": "原子矿融炮"}, "attributes": []}
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cache_path = Path(tmp_dir) / "luper_eval_cache.json"
+            with mock.patch.object(lc, "_EVAL_CACHE", cache_path), \
+                 mock.patch.object(lc.urllib.request, "urlopen", side_effect=OSError("offline")):
+                self.assertIsNone(lc.luper_ref_common_evaluate(payload))
+                lc.luper_ref_common_eval_cache_put(payload, cached_result)
+                out = lc.luper_ref_common_evaluate(reordered)
+        self.assertEqual(out["score"], 88)
+        self.assertRegex(out["cache_date"], r"\d{4}-\d{2}-\d{2}")
+        self.assertFalse(out["cache_stale"])
+
+    def test_weapon_category_lookup(self):
+        from qbot.common import luper_ref_common as lc
+        self.assertEqual(lc.luper_ref_common_weapon_category("托里德"), "rifle")
+        self.assertEqual(lc.luper_ref_common_weapon_category("斯特朗"), "shotgun")
+        self.assertIsNone(lc.luper_ref_common_weapon_category("不存在的武器xyz"))
 
     def test_flow_degrades_on_api_failure(self):
         # API 失败/映射不全时，_grade_with_luper 用内置评级且 degraded=True。
