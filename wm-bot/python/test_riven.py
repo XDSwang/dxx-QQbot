@@ -57,6 +57,26 @@ class TestParse(unittest.TestCase):
         self.assertEqual(len(crit), 1)
         self.assertAlmostEqual(crit[0]["value"], 180.3)
 
+    def test_icon_ocr_prefix_on_any_stat_line(self):
+        # 锁定/元素图标 OCR 噪声不只出现在暴击行，任何词条行都可能出现；
+        # 图标读法因图而异（6 / 66 / o / 6 空格 / 6. 空格），全都要剥掉，
+        # 否则对应词条整行无声丢失，且前缀不含中文以保住武器名行。
+        raw = "\n".join([
+            "原子矿融炮 Geli-", "critacan",
+            "6+127.3%多重射击", "o+180.3%暴击几率", "6 +155.1%伤害",
+            "66+147.2%暴击伤害", "6. -86.6%投射物速度", "6x0.59 对 Corpus 的伤害",
+            "段位8",
+        ])
+        parsed = actions.riven_actions_parse_text(raw)
+        self.assertEqual(len(parsed["stats"]), 6)
+        by_slug = {}
+        for s in parsed["stats"]:
+            by_slug.setdefault(s["slug"], []).append(s)
+        self.assertAlmostEqual(by_slug["critical_chance"][0]["value"], 180.3)
+        self.assertAlmostEqual(by_slug["critical_damage"][0]["value"], 147.2)
+        self.assertAlmostEqual(by_slug["damage"][0]["value"], 155.1)
+        self.assertAlmostEqual(parsed["stats"][4]["value"], -86.6)
+
     def test_multiplier_line(self):
         parsed = actions.riven_actions_parse_text("兰卡\nx0.59 对 Corpus 的伤害")
         self.assertEqual(len(parsed["stats"]), 1)

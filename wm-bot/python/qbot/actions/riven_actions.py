@@ -31,16 +31,25 @@ def riven_actions_download_image(image_url, seq=None):
 
 
 def riven_actions_strip_ocr_prefix(text):
-    """作用：剥掉 OCR 把卡面图标误读成词条行首的 1~2 位数字噪声。
+    """作用：剥掉 OCR 把卡面图标误读成词条行首的任意短噪声前缀。
 
-    参数：text = 单行 OCR 文本（如「6+180.3%暴击几率」）。
-    返回：剥掉前缀后的文本；不符合「1~2 位数字紧跟 +、-、x、× 再加数字」形态时原样返回。
+    参数：text = 单行 OCR 文本（如「6+180.3%暴击几率」「o+180.3%暴击几率」）。
+    返回：剥掉前缀后的文本；找不到「符号(+/-/x/×)+数字」锚点，或锚点前是含中文的
+          实质内容时原样返回。
     副作用：无（纯字符串处理）。
-    说明：卡面词条前的锁 / 元素图标常被 OCR 读成「6」这类单个数字，
-          剥掉后整行才能被 riven_actions_parse_text 的词条正则识别，避免整条词条丢失。
+    说明：卡面任意词条行前都可能有锁 / 元素图标，OCR 读法因图而异（6 / 66 / o /
+          6 空格 / 6. 空格等），不针对某个词条或某种读法。以行内首个「符号+数字」
+          为锚点，只剥它前面的短 ASCII 噪声（≤4 字符数字/字母/点/空格），锚点前
+          含中文则是武器名等实质行、不剥，避免误伤。
     """
-    m = re.match(r"^\d{1,2}([+\-x×]\s*[\d.]+.*)$", text or "")
-    return m.group(1) if m else text
+    s = text or ""
+    m = re.search(r"[+\-x×]\s*[\d.]+", s)
+    if not m or m.start() == 0:
+        return s
+    prefix = s[:m.start()]
+    if re.fullmatch(r"[0-9A-Za-z. ]{1,4}", prefix):
+        return s[m.start():]
+    return s
 
 
 def riven_actions_parse_text(raw_text):
