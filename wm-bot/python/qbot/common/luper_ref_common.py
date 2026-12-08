@@ -237,7 +237,9 @@ def luper_ref_common_evaluate(payload):
             return _luper_ref_common_with_cache_note(
                 cached["result"], cached["version"], True)
         return None
-    if not isinstance(data, dict) or data.get("score") is None or not data.get("weapon"):
+    # score 为 null 只表示 luper 拒绝对整张卡打分（如数值超出当前版本范围、要求核对），
+    # 不等于接口失败：attributes 里的 range / quality 仍有效，照常缓存与展示，供降级复用。
+    if not isinstance(data, dict) or not data.get("weapon") or not data.get("attributes"):
         if cached:
             return _luper_ref_common_with_cache_note(
                 cached["result"], cached["version"], True)

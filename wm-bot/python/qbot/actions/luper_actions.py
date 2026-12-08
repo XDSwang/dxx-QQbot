@@ -34,6 +34,28 @@ def luper_actions_build_payload(parsed, weapon_en=None):
     return {"weapon": weapon_id, "rank": rank, "attributes": attrs, "route": "auto"}
 
 
+def luper_actions_attr_quality(value, rng, stated=None):
+    """作用：算单个词条的品质值（0~100），口径与 luper 一致。
+
+    参数：value = 词条数值；rng = luper 给的 [下限, 上限] 理论区间；
+          stated = luper 直接给的品质值（score 非 null 时才有）。
+    返回：int 品质值；优先用 stated，缺失时按数值在区间内位置线性算（低于下限 0、
+          高于上限 100），rng 无效返回 None。
+    副作用：无（纯计算）。
+    """
+    if stated is not None:
+        return int(stated)
+    if not isinstance(rng, (list, tuple)) or len(rng) != 2:
+        return None
+    try:
+        low, high = float(rng[0]), float(rng[1])
+        if high <= low:
+            return None
+        return max(0, min(100, int(round((float(value) - low) / (high - low) * 100))))
+    except (TypeError, ValueError):
+        return None
+
+
 def luper_actions_render(result, our_score, weapon_category=None):
     """作用：把 luper 评级 API 返回渲染成可发送的中文评级文本（替代我们的评分行）。
 
@@ -54,8 +76,10 @@ def luper_actions_render(result, our_score, weapon_category=None):
                 or "射速" in str(name) or "攻击速度" in str(name)):
             name = "攻击速度" if weapon_category == "melee" else "射速"
         value = attr.get("value", 0)
-        quality_attr = attr.get("quality")
         rng = attr.get("range") or []
+        # score=null 时 luper 不给 quality，但给了 range；按同一口径算品质，
+        # 保证降级/复用时也显示「品质 + 区间」，不再退回内置的 T1 档位。
+        quality_attr = luper_actions_attr_quality(value, rng, attr.get("quality"))
         tail = f"，品质 {quality_attr}" if quality_attr is not None else ""
         if len(rng) == 2:
             tail += f"，区间 {rng[0]:.1f}~{rng[1]:.1f}"

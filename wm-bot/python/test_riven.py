@@ -496,6 +496,31 @@ class TestLuperGrading(unittest.TestCase):
         self.assertIn("攻击速度 +100.0%", melee["lines"][0])
         self.assertIn("射速 +100.0%", rifle["lines"][0])
 
+    def test_score_null_still_shows_quality_and_range(self):
+        # 真机：luper 对超出版本范围的卡返回 score=null，但每条词条带 range。
+        # 不能因 score=null 退回内置 T1 档位；要按 range 算品质、照常显示品质+区间。
+        from qbot.actions import luper_actions as la
+        result = {"score": None, "verdict": "请先核对识别结果", "attributes": [
+            {"id": "multishot", "name": "多重射击", "value": 127.3,
+             "range": [127.9832, 156.424]},
+            {"id": "base_damage_/_melee_damage", "name": "伤害", "value": 261.3,
+             "range": [234.7963, 286.9733]},
+        ]}
+        out = la.luper_actions_render(result, {"score": 60, "rank": "A"})
+        self.assertIn("品质 0，区间 128.0~156.4", out["lines"][0])
+        self.assertIn("品质 51，区间 234.8~287.0", out["lines"][1])
+        self.assertNotIn("T1", " ".join(out["lines"]))
+
+    def test_attr_quality_matches_luper_and_clamps(self):
+        from qbot.actions import luper_actions as la
+        # luper 实测口径：140/[127.9832,156.424]=42；260/[234.7963,286.9733]=48。
+        self.assertEqual(la.luper_actions_attr_quality(140, [127.9832, 156.424]), 42)
+        self.assertEqual(la.luper_actions_attr_quality(260, [234.7963, 286.9733]), 48)
+        self.assertEqual(la.luper_actions_attr_quality(200, [127.9832, 156.424]), 100)
+        self.assertEqual(la.luper_actions_attr_quality(100, [127.9832, 156.424]), 0)
+        self.assertEqual(la.luper_actions_attr_quality(140, [127.9832, 156.424], 42), 42)
+        self.assertIsNone(la.luper_actions_attr_quality(140, None))
+
     def test_eval_cache_reuses_same_weapon_same_stats(self):
         from qbot.common import luper_ref_common as lc
         payload = {"weapon": "/Lotus/Weapons/Grineer/Pistols/HeatGun/GrnHeatGun",
@@ -519,6 +544,44 @@ class TestLuperGrading(unittest.TestCase):
         self.assertEqual(out["cache_version"], "riven-v1")
         self.assertFalse(out["cache_stale"])
 
+    def test_eval_score_null_accepted_not_treated_as_failure(self):
+        # score=null 但带 weapon + attributes 是有效返回（只是 luper 拒评总分），
+        # 必须照常返回、写缓存，不能当失败丢掉让上层退回内置 T1。
+        import json
+        from qbot.common import luper_ref_common as lc
+        payload = {"weapon": "/Lotus/Weapons/Grineer/Pistols/HeatGun/GrnHeatGun",
+                   "rank": 8, "route": "auto", "attributes": [
+                       {"id": "multishot", "value": 127.3, "decimals": 1},
+                       {"id": "base_damage_/_melee_damage", "value": 261.3, "decimals": 1}]}
+        api = {"weapon": {"name": "原子矿融炮"}, "score": None, "verdict": "请先核对识别结果",
+               "attributes": [{"id": "multishot", "name": "多重射击", "value": 127.3,
+                               "range": [127.9832, 156.424]},
+                              {"id": "base_damage_/_melee_damage", "name": "伤害",
+                               "value": 261.3, "range": [234.7963, 286.9733]}]}
+        resp = mock.MagicMock()
+        resp.read.return_value = json.dumps(api).encode("utf-8")
+        resp.__enter__.return_value = resp
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cache_path = Path(tmp_dir) / "luper_eval_cache.json"
+            with mock.patch.object(lc, "_EVAL_CACHE", cache_path), \
+                 mock.patch.object(lc, "luper_ref_common_score_version", return_value="riven-v1"), \
+                 mock.patch.object(lc.urllib.request, "urlopen", return_value=resp):
+                out = lc.luper_ref_common_evaluate(payload)
+        self.assertIsNotNone(out)
+        self.assertIsNone(out["score"])
+        self.assertEqual(len(out["attributes"]), 2)
+        self.assertEqual(out["cache_version"], "riven-v1")
+        # 同样输入再查：零网络直接复用，仍是带区间的完整结果。
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cache_path = Path(tmp_dir) / "luper_eval_cache.json"
+            with mock.patch.object(lc, "_EVAL_CACHE", cache_path), \
+                 mock.patch.object(lc, "luper_ref_common_score_version", return_value="riven-v1"):
+                lc.luper_ref_common_eval_cache_put(payload, api)
+                with mock.patch.object(lc.urllib.request, "urlopen",
+                                       side_effect=OSError("should-not-call")):
+                    reused = lc.luper_ref_common_evaluate(payload)
+        self.assertEqual(len(reused["attributes"]), 2)
+
     def test_eval_cache_same_version_reuses_regardless_of_age(self):
         # 版本没变就一直复用，跟缓存写了多久无关（用户明确：问题不在更新时间）。
         import json
@@ -527,7 +590,9 @@ class TestLuperGrading(unittest.TestCase):
                    "rank": 8, "route": "auto", "attributes": [
                        {"id": "multishot", "value": 127.3, "decimals": 1},
                        {"id": "base_damage_/_melee_damage", "value": 261.3, "decimals": 1}]}
-        fresh = {"score": 95, "weapon": {"name": "原子矿融炮"}, "attributes": []}
+        fresh = {"score": 95, "weapon": {"name": "原子矿融炮"},
+                 "attributes": [{"id": "multishot", "name": "多重射击", "value": 127.3,
+                                 "range": [120, 156]}]}
         resp = mock.MagicMock()
         resp.read.return_value = json.dumps(fresh).encode("utf-8")
         resp.__enter__.return_value = resp
