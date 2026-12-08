@@ -30,25 +30,50 @@ def riven_actions_download_image(image_url, seq=None):
     return dest
 
 
-def riven_actions_strip_ocr_prefix(text):
-    """作用：剥掉 OCR 把卡面图标误读成词条行首的任意短噪声前缀。
+def riven_actions_clean_ocr_stat_line(text):
+    """作用：清掉 OCR 把卡面图标误读成噪声后夹在词条数值周围的短 ASCII 碎片。
 
-    参数：text = 单行 OCR 文本（如「6+180.3%暴击几率」「o+180.3%暴击几率」）。
-    返回：剥掉前缀后的文本；找不到「符号(+/-/x/×)+数字」锚点，或锚点前是含中文的
-          实质内容时原样返回。
+    参数：text = 单行 OCR 文本（如「6+180.3%暴击几率」「+6+127.3%多重射击」
+          「+127.3%o多重射击」「锁定+127.3%多重射击」）。
+    返回：可被词条正则解析的规整行 `符号+数值%词条名`；不是词条行（没有数值或
+          数值与中文之间不是合法分隔符）时原样返回。
     副作用：无（纯字符串处理）。
-    说明：卡面任意词条行前都可能有锁 / 元素图标，OCR 读法因图而异（6 / 66 / o /
-          6 空格 / 6. 空格等），不针对某个词条或某种读法。以行内首个「符号+数字」
-          为锚点，只剥它前面的短 ASCII 噪声（≤4 字符数字/字母/点/空格），锚点前
-          含中文则是武器名等实质行、不剥，避免误伤。
+    说明：图标噪声不只在行首，也可能落在符号与数字之间、百分号之后、甚至词条名
+          中间。以「后面紧跟合法分隔符与中文词条名的数值」为锚点重建该行，只认
+          数值前后的短 ASCII 噪声；中文前缀（如 OCR 直接读出「锁定」）不影响锚点，
+          但武器名行没有合法数值分隔符、不会被当成词条，避免误伤。
     """
     s = text or ""
-    m = re.search(r"[+\-x×]\s*[\d.]+", s)
-    if not m or m.start() == 0:
-        return s
-    prefix = s[:m.start()]
-    if re.fullmatch(r"[0-9A-Za-z. ]{1,4}", prefix):
-        return s[m.start():]
+    value_runs = list(re.finditer(r"\d[\d.]*", s))
+    for value_run in reversed(value_runs):
+        tail = s[value_run.end():]
+        separator_match = re.match(
+            r"(?:%|m|M|米|秒|√|·|×|x|[.\s]|\d{1,2}|[A-Za-z]){0,10}", tail)
+        separator = separator_match.group()
+        attr_text = tail[len(separator):]
+        if not attr_text or not re.match(r"[\u4e00-\u9fff]", attr_text):
+            continue
+        if re.search(r"\d+\.\d+", separator):
+            continue
+        before_value = s[:value_run.start()]
+        sign_match = re.search(r"([+\-x×X])[0-9A-Za-z. ]{0,4}$", before_value)
+        if sign_match:
+            sign = sign_match.group(1)
+        elif re.fullmatch(r"[0-9A-Za-z. ]{0,8}", before_value):
+            sign = ""
+        else:
+            continue
+        value_text = value_run.group().strip(".")
+        try:
+            float(value_text)
+        except ValueError:
+            continue
+        # 词条名中间的短 ASCII 噪声（如「多6重射击」）不是内容，中文之间的空格
+        # 加英文词（如「对 Corpus 的伤害」）超过 4 字符，不在此清理范围内。
+        attr_text = re.sub(r"(?<=[\u4e00-\u9fff])[0-9A-Za-z. ]{1,4}(?=[\u4e00-\u9fff])",
+                           "", attr_text)
+        attr_text = re.sub(r"[0-9A-Za-z. ]{1,4}$", "", attr_text).strip()
+        return "%s%s%%%s" % (sign, value_text, attr_text)
     return s
 
 
@@ -91,9 +116,9 @@ def riven_actions_parse_text(raw_text):
         r"^([+\-x×]?\s*[\d.]+)\s*(?:%|m|M|米|秒|√|·|×|x|[.\s]|\d{1,2})*([\u4e00-\u9fff][^\n]*)$")
     stats = []
     for ln in lines:
-        # 图标被 OCR 读成行首数字（如「6+180.3%暴击几率」）时先剥掉，
-        # 否则词条整行不匹配正则、暴击等词条会无声消失；武器名判定仍用原始行。
-        stat_line = riven_actions_strip_ocr_prefix(ln)
+        # 图标 OCR 噪声可能在行首、符号后、百分号后或词条名中间，先按结构规整，
+        # 否则对应词条整行不匹配正则、无声消失；武器名判定仍用原始行。
+        stat_line = riven_actions_clean_ocr_stat_line(ln)
         m = stat_re.match(stat_line)
         if weapon is None:
             # 武器名候选必须含中文或至少 2 个连续英文字母；纯数字/符号行（如 OCR

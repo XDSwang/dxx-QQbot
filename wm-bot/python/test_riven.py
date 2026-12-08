@@ -77,6 +77,28 @@ class TestParse(unittest.TestCase):
         self.assertAlmostEqual(by_slug["damage"][0]["value"], 155.1)
         self.assertAlmostEqual(parsed["stats"][4]["value"], -86.6)
 
+    def test_icon_ocr_noise_at_any_position_in_stat_line(self):
+        # 图标噪声不只在行首：符号后、百分号后、词条名中间、连续多重、
+        # OCR 直接读出中文「锁定」都要剥掉；同一张卡的多条词条要同时生效。
+        raw = "\n".join([
+            "原子矿融炮 Geli-", "critacan",
+            "6+127.3%多重射击", "+6+180.3%暴击几率",
+            "+109%本冰冻伤害", "+147.2%o暴击伤害",
+            "+155.1%多6重射击", "-84.1%弹药最大值",
+            "锁定+66.6%触发几率", "段位8",
+        ])
+        parsed = actions.riven_actions_parse_text(raw)
+        self.assertEqual(len(parsed["stats"]), 7)
+        by_slug = {}
+        for stat in parsed["stats"]:
+            by_slug.setdefault(stat["slug"], []).append(stat)
+        self.assertAlmostEqual(by_slug["multishot"][0]["value"], 127.3)
+        self.assertAlmostEqual(by_slug["multishot"][1]["value"], 155.1)
+        self.assertAlmostEqual(by_slug["critical_chance"][0]["value"], 180.3)
+        self.assertAlmostEqual(by_slug["critical_damage"][0]["value"], 147.2)
+        self.assertAlmostEqual(by_slug["status_chance"][0]["value"], 66.6)
+        self.assertEqual(parsed["weapon"], "原子矿融炮 Geli-critacan")
+
     def test_multiplier_line(self):
         parsed = actions.riven_actions_parse_text("兰卡\nx0.59 对 Corpus 的伤害")
         self.assertEqual(len(parsed["stats"]), 1)
