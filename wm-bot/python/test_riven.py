@@ -138,6 +138,32 @@ class TestParse(unittest.TestCase):
         from qbot.actions import luper_actions as la
         self.assertIsNotNone(la.luper_actions_build_payload(parsed))
 
+    def test_two_letter_ascii_noise_not_preferred_over_chinese_weapon(self):
+        # 真机 2026-12-08 16:46 那张：OCR 首行把图标读成两个字母「wP」，满足
+        # ≥2 字母的旧武器名判定，抢占了武器名位，真名「原子矿融炮 Sati」没选上，
+        # weapon_zh 为 None → payload 为空 → 静默降级内置评级，品质/区间全丢。
+        # 修法：中文候选（≥2 连续中文）优先，ASCII 候选只作回退；段位行不占位。
+        raw = "\n".join([
+            "wP", "18r", "原子矿融炮 Sati", "critatox",
+            "0+143.6%多重射击", "+102.4%@毒素伤害", "+178.6%暴击几率",
+            "-85.2%触发时间", "段位8", "071",
+        ])
+        parsed = actions.riven_actions_parse_text(raw)
+        self.assertEqual(parsed["weapon"], "原子矿融炮 Sati")
+        self.assertEqual(parsed["weapon_zh"], "原子矿融炮")
+        self.assertEqual(len(parsed["stats"]), 4)
+        from qbot.actions import luper_actions as la
+        self.assertIsNotNone(la.luper_actions_build_payload(parsed))
+
+    def test_rank_line_never_weapon_and_ascii_fallback(self):
+        # 「段位8」含中文但不能当武器名；没有任何中文武器名时回退首个 ≥2 字母行。
+        parsed = actions.riven_actions_parse_text("段位8\n+93.8%触发几率\n-59%装填速度")
+        self.assertIsNone(parsed["weapon_zh"])
+        self.assertNotIn("段位", parsed["weapon"] or "")
+        parsed2 = actions.riven_actions_parse_text("wP\n段位11\n+93.8%触发几率\n-59%装填速度")
+        self.assertEqual(parsed2["weapon"], "wP")
+        self.assertIsNone(parsed2["weapon_zh"])
+
     def test_lost_minus_sign_repaired_when_all_positive(self):
         # 真机 2026-12-08 15:07 那张：原图「-79.8% 弹药最大值」被 OCR 读成
         # 「79.8%弹药最大值」（负号丢失），解析层按 value>=0 判正 → 4 条全正，
