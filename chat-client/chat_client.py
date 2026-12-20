@@ -45,6 +45,12 @@ DEFAULT_SETTINGS = {
 CACHE_TTL = 300.0               # 缓存免校验秒数；超过后重探
 _last_request_at = {}
 
+# 聊天桥接零历史：模型看不到上一条消息。本群最近一条"带图/@别人"后的一段时间内，
+# 紧跟的纯文字多半是接着别人话题聊，模型必然理解错，短窗口内一律静默、不交模型。
+# @机器人 是明确对话，不受此窗口限制。
+CONTEXT_WINDOW = 60.0           # 接话上下文静默窗口（秒）
+_group_context_at = {}          # {群号: 最近一条带图/@别人消息的时间戳}
+
 
 def read_settings():
     """作用：从环境变量读取桥接配置，缺项用默认值。
@@ -341,6 +347,12 @@ def _host_from_url(url):
         return ""
 
 
+def _mentions_others(text, ctx):
+    """群消息是否明确@了别人（不是@机器人）。官方占位符 <@...> 或开头明文 @昵称都算。"""
+    raw = str((ctx or {}).get("raw") or text or "")
+    return "<@" in raw or raw.lstrip().startswith(("@", "＠"))
+
+
 def check_chat_scope(ctx, settings):
     """作用：判断这条消息是否允许触发聊天。
 
@@ -421,6 +433,31 @@ def make_chat_fallback(settings=None):
 
     def fallback(text, ctx=None):
         info = ctx or {}
+        channel = str(info.get("channel") or info.get("message_type") or "").lower()
+        is_group = channel == "group"
+        at_me = bool(info.get("at_me"))
+        # —— 记录"本群最近一条带图/@别人"的时间，供后续纯文字判定上下文 ——
+        # 只在群消息记；@机器人(at_me)是明确对话，不算"接别人话题"的信号。
+        mentions_other = is_group and not at_me and _mentions_others(text, info)
+        has_image = bool(info.get("image_url"))
+        if is_group and (mentions_other or has_image):
+            gid = str(info.get("group_id") or "")
+            if gid:
+                _group_context_at[gid] = time.time()
+        # 带图片的消息不接话：聊天桥接是纯文本，模型看不到图片内容，硬答必然答非所问。
+        # 紫卡分析带图在 official_flow 走独立 OCR 分支，不会进到这里，不受影响。
+        if has_image:
+            return None
+        # 群里明确@了别人（不是@机器人）的消息不接话：那是针对特定人的对话，机器人插进去会答非所问。
+        if mentions_other:
+            return None
+        # 群里紧跟在"带图/@别人"后面的纯文字（没@机器人、没图）：模型零历史，
+        # 看不到上一条，硬答必错；短窗口内静默。@机器人 是明确对话，不受窗口限制。
+        if is_group and not at_me and not has_image:
+            gid = str(info.get("group_id") or "")
+            last = _group_context_at.get(gid, 0.0)
+            if gid and (time.time() - last) < CONTEXT_WINDOW:
+                return None
         # 队列里还有等待处理的任务（官方流 job 打的标记）：跳过，保持单线不堆积。
         if info.get("queue_backlog"):
             return None
