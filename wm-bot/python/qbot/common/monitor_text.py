@@ -136,14 +136,32 @@ def monitor_label(text):
             return "【平原昼夜监控信息如下】"
     return "【%s监控信息如下】" % matched
 
+def _push_worthy(t, state):
+    """该栏目这一轮值不值得进周期推送（只挡「没有实质新信息」的形态）。
+
+    目前只管商人：用户 2026-12-11 反馈——商人离场后周期推送仍发一条「x 后抵达」，
+    商人刚 active 但商品接口还没回填时又发一条「已在某地」空壳，等于在真正的
+    「到场 + 商品」之前多刷两条。规矩改为：只有【已到场且拿到商品】才推；
+    离场倒计时 / 空壳一律不推。用户主动问「商人」时仍由 worldstate 如实回答，
+    不受这里影响（这里只作用于周期推送的拆分入口）。
+    """
+    if t == "voidtrader":
+        vt = (state or {}).get("voidTrader") or {}
+        return bool(vt.get("active")) and bool(vt.get("inventory"))
+    return True
+
+
 def _parts_of(state, types, key=None):
     """按栏目拆分格式化结果，便于附带时精确剔除重复栏目（顺序按 TYPES 展示序）。
 
     key：会话键；提供时 fissures / steel 会应用该会话的维度过滤。
+    带 _push_worthy 门槛：没有实质信息的栏目不进周期推送（见 _push_worthy）。
     """
     out = []
     for t in ws.TYPES:
         if t not in types:
+            continue
+        if not _push_worthy(t, state):
             continue
         txt = _col_text(state, t, key)
         if txt:
