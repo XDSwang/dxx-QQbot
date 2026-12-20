@@ -84,5 +84,55 @@ class TestGetStateRecomputes(unittest.TestCase):
         self.assertIsNone(ws.get_state())
 
 
+class TestArbitrationTable(unittest.TestCase):
+    """「仲裁表」指令：当前 + 未来整点轮换列表（本地表推算，零请求）。"""
+
+    def setUp(self):
+        self._orig = (ws._arbi_read, ws._arbi_state)
+        # startTs 对齐到「当前小时往前数 2 个整点」：idx0=2，表长够 12 格展示
+        self.start = (int(time.time()) // 3600 - 2) * 3600
+        sched = {"startTs": self.start, "stepSec": 3600,
+                 "nodes": ["a", "b", "c"],
+                 "seq": ([0, 1, 2] * 18)[:52]}   # 52 格：够展示 48 格（当前+后 47）
+        pool = {
+            "a": {"systemNameZh": "地球", "nameZh": "Tikal", "missionNameZh": "挖掘",
+                  "factionNameZh": "Infestation", "minEnemyLevel": 6, "maxEnemyLevel": 16},
+            "b": {"systemNameZh": "土星", "nameZh": "Caracol", "missionNameZh": "叛逃",
+                  "factionNameZh": "Grineer", "minEnemyLevel": 20, "maxEnemyLevel": 30},
+            "c": {"systemNameZh": "火卫二", "nameZh": "Iliac", "missionNameZh": "防御",
+                  "factionNameZh": "Infestation", "minEnemyLevel": 10, "maxEnemyLevel": 20},
+        }
+        self.tables = (sched, pool)
+        ws._arbi_read = lambda: self.tables
+
+    def tearDown(self):
+        ws._arbi_read, ws._arbi_state = self._orig
+
+    def test_parse_command(self):
+        cmd = ws.parse_ws_command("仲裁表")
+        self.assertEqual(cmd["action"], "query")
+        self.assertEqual(cmd["types"], ["arbitration_table"])
+        # 单栏「仲裁」不受影响：仍是 arbitration，不是表
+        self.assertEqual(ws.parse_ws_command("仲裁")["types"], ["arbitration"])
+        self.assertEqual(ws.parse_ws_command("仲裁轮换")["types"], ["arbitration_table"])
+
+    def test_table_rows(self):
+        out = ws._fmt_arbitration_table(None)
+        idx0 = int(time.time()) // 3600 - 2
+        # 首行 ▶ 标当前；行数 = 48（当前 + 后 47 格，表长 52 覆盖得住）
+        self.assertIn("▶", out)
+        self.assertIn("地球/Tikal · 挖掘", out)          # seq[2]=a，当前格
+        self.assertIn("土星/Caracol · 叛逃", out)        # 下一格
+        self.assertEqual(out.count("\n") + 1, 49)        # 头 1 行 + 48 数据行
+        cur_hhmm = time.strftime("%H:%M", time.localtime(self.start + idx0 * 3600))
+        self.assertIn(cur_hhmm, out)
+
+    def test_table_unavailable(self):
+        ws._arbi_read = lambda: None
+        ws._arbi_state = lambda now=None: None
+        out = ws._fmt_arbitration_table(None)
+        self.assertIn("轮换表暂不可用", out)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

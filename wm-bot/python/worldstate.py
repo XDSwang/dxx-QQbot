@@ -2134,6 +2134,55 @@ def _fmt_arbitration(s):
     return line
 
 
+def _fmt_arbitration_table(s, _hours=48):
+    """仲裁轮换表：当前那张 + 未来 _hours 小时内的整点轮换（本地表推算）。
+
+    参数：s = get_state() 的世界状态（本函数不读它——轮换数据直接走本地
+          arbys_schedule.json / arbys_nodes.json，arbi.wf.wiki 的表本来就固化了
+          完整轮换序号 seq，后续每一格都能本地算出来）；_hours = 展示张数。
+    返回：多行文本（▶ 当前行 + 每整点一行的节点/类型/阵营）；
+          表不可用时给明确提示，不回错误堆栈。
+    副作用：表缺失/覆盖不到当前时刻时按 _arbi_state 既有节流联网重抓
+           （表 7 天一同步，平时零请求）。
+    注：本地表覆盖约 5 年、数万格，「全部写入」物理上不可能；48 格（两整天）
+        单页卡片正好装满（BOX_MAX_PAGE_H 2400px），再多就会切页拆图。
+    """
+    now = time.time()
+    tables = _arbi_read()
+    cur = _arbi_calc(tables, now) if tables else None
+    if tables is None or cur is None:
+        # 表缺失 / 覆盖不到 now：走 _arbi_state 的既有重抓逻辑，再回读本地表
+        a = _arbi_state(now)
+        tables = _arbi_read() or tables
+        cur = a or (_arbi_calc(tables, now) if tables else None)
+    if not cur or not tables:
+        return ("🛡️ 仲裁表：（轮换表暂不可用 —— arbi.wf.wiki 没取到数据，"
+                "后台会自动重试；稍后再发「仲裁表」即可）")
+    sched, nodes = tables
+    seq, pool = sched.get("seq") or [], sched.get("nodes") or []
+    try:
+        step, start = int(sched.get("stepSec") or 3600), float(sched.get("startTs") or 0)
+    except (TypeError, ValueError):
+        return ("🛡️ 仲裁表：（轮换表结构异常，后台会自动重试；"
+                "稍后再发「仲裁表」即可）")
+    idx0 = int((now - start) // step)
+    rows = []
+    for i in range(idx0, min(idx0 + _hours, len(seq))):
+        sel = seq[i]
+        if not isinstance(sel, int) or not (0 <= sel < len(pool)):
+            continue
+        info = nodes.get(pool[sel]) or {}
+        system, name = _clean(info.get("systemNameZh")), _clean(info.get("nameZh"))
+        node = f"{system}/{name}" if system and name else (name or system or "?")
+        mt = _clean(info.get("missionNameZh")) or "?"
+        en = _clean(info.get("factionNameZh")) or "?"
+        t0 = start + i * step
+        mark = "▶ " if i == idx0 else "  "
+        rows.append(f"{mark}{time.strftime('%H:%M', time.localtime(t0))} {node} · {mt} · {en}")
+    head = f"🛡️ 仲裁表（▶ 当前，每小时整点换；后 {_hours - 1} 小时轮换）："
+    return "\n".join([head] + rows)
+
+
 # 活动描述里带的地名 → 所在星球：数据源只给「热美亚裂缝（奥布山谷）」这种，
 # 补上星球才能一眼看出要去哪（已有星球名的不重复加）。
 _EVENT_PLACE = {
@@ -2704,6 +2753,7 @@ TYPES = {
     "circuit":      ("回廊", _fmt_circuit),
     "sortie":       ("突击", _fmt_sortie),
     "arbitration":  ("仲裁", _fmt_arbitration),
+    "arbitration_table": ("仲裁表", _fmt_arbitration_table),
     "fissures":     ("裂缝", _fmt_fissures),
     "steel":        ("钢铁裂缝", _fmt_steel),
     "railjack":     ("九重天裂缝", _fmt_railjack),
@@ -2745,6 +2795,8 @@ KEYWORDS = {
     "incarnon": "circuit",
     "突击": "sortie", "sortie": "sortie",
     "仲裁": "arbitration", "arbitration": "arbitration", "arb": "arbitration",
+    # 「仲裁表」= 轮换表视图（当前 + 未来整点列表），与单栏「仲裁」独立一档
+    "仲裁表": "arbitration_table", "仲裁轮换": "arbitration_table",
     "裂缝": "fissures", "fissure": "fissures", "fissures": "fissures",
     "钢铁": "steel", "钢铁裂缝": "steel", "steel": "steel", "steelpath": "steel",
     # 九重天裂缝是独立一栏（Empyrean 虚空风暴）：和普通/钢铁裂缝并列，不是子分类
