@@ -641,13 +641,40 @@ def save_i18n(data):
 def is_cjk(s):
     return any('\u4e00' <= ch <= '\u9fff' for ch in (s or ""))
 
+def _whole_word_in(word, text):
+    """作用：判断英文词 word 是否作为「完整词」出现在 text 中（词两边不是英文字母）。
+
+    参数：word = 要找的英文键（可含空格 / 连字符，如 "boltor" / "dual toxocyst"）；
+          text = 待查文本（小写化后的用户输入，可能夹中文，如 "毒囊双枪 cori-cronican"）。
+    返回：bool，命中完整词返回 True；word 为空或只作为别的英文词的子串返回 False。
+    副作用：无，纯字符串判定，不读词库不发请求。
+    说明：词边判定用「非 [a-z]」——中文、数字、空格、连字符都算边界，故 "cr" 不会命中
+          "cori-cronican"（c 后紧跟 o），但 "boltor" 能命中 "boltor prime set"（后跟空格）。
+    """
+    if not word:
+        return False
+    w = word.lower()
+    start = 0
+    while True:
+        i = text.find(w, start)
+        if i < 0:
+            return False
+        left_ok = i == 0 or not text[i - 1].isascii() or not text[i - 1].isalpha()
+        j = i + len(w)
+        right_ok = j == len(text) or not text[j].isascii() or not text[j].isalpha()
+        if left_ok and right_ok:
+            return True
+        start = i + 1
+
+
 def lookup_i18n(token):
     """按英文或中文名（可带多余词）查出翻译条目 {en,zh,src}；查不到返回 None。
 
     键是英文名（小写），但用户可能输入中文名 —— 这里同时做：
       1) 精确键匹配；2) 中文名精确匹配（必须排在子串前，否则 Prime 后缀被基础名截胡）；
-      3) 英文子串匹配；4) 中文子串匹配。
-    这样 `翻译 螺钉步枪`、`翻译 螺钉步枪Prime` 与 `翻译 Boltor` 都能各命中对应条目。
+      3) 英文完整词匹配（词两边非英文字母，不取裸子串）；4) 中文子串匹配。
+    这样 `翻译 螺钉步枪`、`翻译 螺钉步枪Prime` 与 `翻译 Boltor` 都能各命中对应条目；
+    且紫卡名 `Cori-cronican` 里的 `cr` 不会被当成「星币」缩写抢走整串翻译。
     """
     token = (token or "").strip().lower()
     if not token:
@@ -661,10 +688,12 @@ def lookup_i18n(token):
         if zh and zh == token:
             return v
     # 子串匹配取「最长命中」：避免 "Boltor Prime Set" 被 "boltor"、
-    # "螺钉步枪Prime" 被 "螺钉步枪" 这类基础名截胡
+    # "螺钉步枪Prime" 被 "螺钉步枪" 这类基础名截胡。
+    # 英文键按「完整词」命中（词边或非字母数字），不再用裸子串：紫卡名
+    # "Cori-cronican" 里的 "cr" 会被裸子串当成「星币」缩写抢走整串翻译。
     best, best_len = None, 0
     for k, v in entries.items():
-        if k and k in token and len(k) > best_len:
+        if k and len(k) > best_len and _whole_word_in(k, token):
             best, best_len = v, len(k)
     if best:
         return best
@@ -705,6 +734,33 @@ def resolve_query_name(name):
                 f"或把中英文名加进 data/i18n.json")
         return en, name, None
     return name, translate_en_to_zh(name), None
+
+
+def resolve_riven_weapon_name(name):
+    """紫卡查询专用：把「武器名+紫卡名」整体归一为武器名（紫卡名无翻译，须剥掉）。
+
+    参数：name = 用户输入的紫卡查询名（中文武器名 / 英文武器名 / 中英混排，
+          后面可能粘着无中文翻译的紫卡随机名，如 Cori-cronican / Riven / Feva-toxido）。
+    返回：(英文武器名, 中文展示名, 错误信息)——中文走翻译表；纯英文用完整词匹配
+          提取词库命中的武器名（紫卡名无翻译被跳过），提取不到则原样返回。
+    副作用：无，只查本地词库，不发网络请求。
+    说明：只对紫卡路径使用——物品查询不能用它，否则 Torid Prime 这类物品名
+          会被基础名截胡（紫卡按武器族归档，Prime 归到基础武器本就无害）。
+    """
+    name = (name or "").strip()
+    if is_cjk(name):
+        return resolve_query_name(name)
+    # 纯英文 / 中英混排：完整词匹配取最长的武器名。紫卡随机名不在词库、被跳过；
+    # 合法多词武器名（Boltor Prime Set）本身是完整词库键，取最长命中整体保住。
+    entries = load_i18n().get("entries", {})
+    best_en, best_zh, best_len = None, None, 0
+    for k, v in entries.items():
+        if k and len(k) > best_len and _whole_word_in(k, name.lower()):
+            best_en, best_zh, best_len = v.get("en"), v.get("zh"), len(k)
+    if best_en:
+        return best_en, best_zh, None
+    return name, translate_en_to_zh(name), None
+
 
 def _translate_reply(title, en, zh, note):
     """翻译指令统一回复：只给名称对照，并明确 wiki 正文（获取方式/材料）不在此提供。"""
@@ -1403,7 +1459,50 @@ def summarize_selected(selected, full_rows):
 
 
 # ----------------------------- 取数 -----------------------------
-def fetch_item(name):
+# 查询变体：群友常写「0洗」「满级」修饰词，对应 WM 订单/拍卖的筛选维度。
+# variant 取值：None（不筛，默认）/ "reroll0"（紫卡 0 洗）/ "rank5"（赋能满级）/ "radiant"（遗物光辉）。
+VARIANT_LABELS = {
+    "reroll0": "0洗",
+    "rank5": "满级",
+    "radiant": "光辉(满级)",
+}
+
+
+def parse_variant(name):
+    """从查询名里剥出变体修饰词，返回 (剩余名字, variant)。
+
+    参数：name = 查询名（可含「0洗」「满级」前缀，如「0洗托里德」「满级 赋能」）。
+    返回：(str, str|None) —— 剩余名字（已 strip）与 variant 常量；无修饰词时 variant 为 None。
+    副作用：无，纯字符串处理。不判断合法物品类型，类型由调用方按 type 决定。
+    """
+    rest = (name or "").strip()
+    for token, variant in (("0洗", "reroll0"), ("满级", "rank5")):
+        if rest.lower().startswith(token):
+            return rest[len(token):].strip(), variant
+    return rest, None
+
+
+def _order_matches_variant(order, variant, is_relic=False):
+    """判断一条 WM 订单是否符合变体筛选（action 层，纯函数）。
+
+    参数：order = WM /v2/orders/item 的单条订单 dict；
+          variant = VARIANT_LABELS 里的取值或 None；is_relic = 该物品是否为遗物。
+    返回：bool，符合返回 True；variant 为 None 时一律 True。
+    副作用：无。
+    """
+    if not variant:
+        return True
+    # 遗物没有等级（rank 恒为 None），用户说的「满级遗物」= 精炼到光辉 radiant。
+    if is_relic:
+        return str(order.get("subtype") or "").lower() == "radiant"
+    if variant == "rank5":
+        return order.get("rank") == 5
+    if variant == "radiant":
+        return str(order.get("subtype") or "").lower() == "radiant"
+    return True
+
+
+def fetch_item(name, variant=None):
     if SOURCE == "mock":
         pace_gate("api.warframe.market")   # 离线演示也遵守同域名 3~5 秒礼貌间隔（演示真实行为）
         return mock_fetch("item", name)
@@ -1433,6 +1532,13 @@ def fetch_item(name):
         _save_slug(key, slug)
         if not orders:
             raise RuntimeError(f"「{name}」(slug={slug}) 当前无在售订单")
+        # 变体筛选（rank5 / radiant）：遗物走 subtype=radiant，赋能走 rank=5。
+        if variant:
+            is_relic = "relic" in slug.lower()
+            orders = [o for o in orders if _order_matches_variant(o, variant, is_relic)]
+            if not orders:
+                label = "光辉" if is_relic else VARIANT_LABELS.get(variant, variant)
+                raise RuntimeError(f"「{name}」当前没有「{label}」的在售订单")
         rows = []
         for o in orders:
             price = o.get("platinum")
@@ -1449,7 +1555,14 @@ def fetch_item(name):
         if not rows:
             raise RuntimeError(f"「{name}」(slug={slug}) 订单无有效价格")
         rows, _ = _finish_rows(rows)
-        data = summarize_selected(select_cheapest_offers(select_reachable_offers(rows)), rows)
+        reachable = select_reachable_offers(rows)
+        # 变体筛选后若可达卖家为空（稀缺品类如光辉遗物常全是离线挂单），放宽到全部订单，
+        # 否则会出现「查到了却显示无数据」。价格照报，但注记说明卖家离线、可能联系不上。
+        offline_fallback = bool(variant and not reachable and rows)
+        picked = reachable if reachable else (rows if offline_fallback else [])
+        data = summarize_selected(select_cheapest_offers(picked), rows)
+        if offline_fallback:
+            data["offlineOnly"] = True
         _log(f"slug 命中 {slug}，已记入局部缓存（下次只发 1 个请求）")
         # Prime 回退注记：用户输入不含 prime 但命中的是 *_prime_set，说明普通版
         # 在 WM 不可交易、已自动落到 Prime 整套——必须说清，不然用户以为查的是原词。
@@ -1463,19 +1576,27 @@ def fetch_item(name):
             data["fallbackZh"] = (translate_en_to_zh(data["fallbackEn"])
                                   or f"{zh_base} Prime 套装")
         data["url"] = f"https://warframe.market/items/{slug}"   # WM 网页（具体物品页）
+        if variant:
+            label = "光辉" if "relic" in slug.lower() else VARIANT_LABELS.get(variant, variant)
+            note = f"筛选：{label}"
+            if data.get("offlineOnly"):
+                note += "（卖家均离线，价格仅供参考，可能联系不上）"
+            data["filterNote"] = (data["filterNote"] + "；" + note) if data.get("filterNote") else note
         return data
     raise ItemNotFound(
         f"「{name}」在 WM 找不到对应可交易物品（已试：{', '.join(tried)}）。"
         "请用 WM 上的完整物品名，例如 Boltor Prime Set / Boltor Prime Blueprint / Saryn Prime Systems")
 
 
-def fetch_riven(name, stat_groups=None, stat_label=""):
-    """拉某把武器的紫卡拍卖，可按词条组筛选。
+def fetch_riven(name, stat_groups=None, stat_label="", variant=None):
+    """拉某把武器的紫卡拍卖，可按词条组与变体筛选。
 
     参数：name = 武器英文名；
           stat_groups = 词条组列表（每组是 url_name 元组，组内 OR、组间 AND），
                         None / 空表示不筛词条（老行为）；
-          stat_label = 用户输入的简写标签（只用于回复里展示筛选条件）。
+          stat_label = 用户输入的简写标签（只用于回复里展示筛选条件）；
+          variant = 变体筛选常量，"reroll0" 表示只留 0 洗（re_rolls==0）的紫卡，
+                    None 表示不筛（老行为）。
     返回：与 fetch_item 同结构的 dict，另含 filterNote（筛选摘要，不筛时没有该键）。
     副作用：发一次网络请求到 api.warframe.market（经同域名 3~5 秒节流）。
     """
@@ -1499,6 +1620,11 @@ def fetch_riven(name, stat_groups=None, stat_label=""):
         price = buyout if buyout is not None else a.get("starting_price")
         if price is None:
             continue
+        # 0 洗筛选：re_rolls==0（未洗练过的紫卡）；WM 拍卖 item 自带该字段。
+        if variant == "reroll0":
+            rerolls = (a.get("item") or {}).get("re_rolls")
+            if rerolls is not None and rerolls != 0:
+                continue
         ow = a.get("owner") or {}
         row = {
             "seller": ow.get("ingame_name", "?"),
@@ -1538,10 +1664,15 @@ def fetch_riven(name, stat_groups=None, stat_label=""):
                 "filterNote": filter_note,
             }
     if not rows:
+        if variant == "reroll0":
+            raise RuntimeError(f"「{name}」当前没有 0 洗紫卡在售（该武器 {scanned} 条拍卖均有洗练）")
         raise RuntimeError(f"「{name}」拍卖无有效价格")
     rows, _ = _finish_rows(rows)
     result = summarize_selected(select_cheapest_offers(select_reachable_offers(rows)), rows)
     result["url"] = f"https://warframe.market/auctions/riven/{slug}"   # WM 网页（紫卡拍卖页）
+    if variant == "reroll0":
+        extra = f"筛选：0洗（该武器在售 {scanned} 条）"
+        filter_note = (filter_note + "；" + extra) if filter_note else extra
     if filter_note:
         result["filterNote"] = filter_note
     return result
@@ -1554,7 +1685,7 @@ def query_riven_filtered(name, stat_groups, stat_label=""):
     返回：与 query 同结构的 result（served=fresh / error）。
     副作用：发一次 wm 网络请求；不读写 cache.json——带词条的组合太散，缓存只会串味。
     """
-    en_name, zh_disp, err = resolve_query_name(name)
+    en_name, zh_disp, err = resolve_riven_weapon_name(name)
     if err:
         return {"served": "error", "entry": None, "error": True,
                 "errorMsg": err, "retrying": False, "permanent": True}
@@ -1565,6 +1696,36 @@ def query_riven_filtered(name, stat_groups, stat_label=""):
                 "errorMsg": str(exc), "retrying": False, "permanent": True}
     entry = {
         "type": "riven", "name": en_name, "zh": zh_disp, "data": data,
+        "source": data.get("url") or API,
+        "lastUpdated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "ts": int(time.time() * 1000), "status": "ok",
+    }
+    return {"served": "fresh", "entry": entry, "en": en_name, "zh": zh_disp}
+
+
+def query_variant(type_, name, variant):
+    """带变体筛选的查询（0洗紫卡 / 满级赋能 / 光辉遗物）：现查，不走查询缓存。
+
+    参数：type_ = "riven" 或 "item"；name = 中文/英文物品名；variant = 变体常量。
+    返回：与 query 同结构的 result（served=fresh / error）；错误时 permanent=True。
+    副作用：发一次 wm 网络请求（经同域名节流）；不读写 cache.json——变体组合太散，缓存只会串味。
+    """
+    # 紫卡名无翻译、常粘在武器名后（Torid Riven），走专用解析剥掉；物品名保持原解析。
+    resolver = resolve_riven_weapon_name if type_ == "riven" else resolve_query_name
+    en_name, zh_disp, err = resolver(name)
+    if err:
+        return {"served": "error", "entry": None, "error": True,
+                "errorMsg": err, "retrying": False, "permanent": True}
+    try:
+        if type_ == "riven":
+            data = fetch_riven(en_name, variant=variant)
+        else:
+            data = fetch_item(en_name, variant=variant)
+    except Exception as exc:
+        return {"served": "error", "entry": None, "error": True,
+                "errorMsg": str(exc), "retrying": False, "permanent": True}
+    entry = {
+        "type": type_, "name": en_name, "zh": zh_disp, "data": data,
         "source": data.get("url") or API,
         "lastUpdated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "ts": int(time.time() * 1000), "status": "ok",
@@ -1730,6 +1891,9 @@ def query(text_or_cmd, force=False):
         zh_disp = text_or_cmd.get("zh")
         if type_ == "translate":
             return {"served": "translate", "text": translate_command(name)}
+        variant = text_or_cmd.get("variant")
+        if variant:
+            return query_variant(type_, name, variant)
     else:
         cmd = parse_command(text_or_cmd)
         if not cmd:
@@ -1742,6 +1906,9 @@ def query(text_or_cmd, force=False):
         name = cmd["name"]
         force = bool(force) or bool(cmd.get("force"))
         zh_disp = None
+        variant = cmd.get("variant")
+        if variant:
+            return query_variant(type_, name, variant)
 
     # 中文输入 -> 翻成英文再去 WM 查（我们始终以英文查 WM）
     en_name, zh_disp, err = resolve_query_name(name)
@@ -1773,8 +1940,13 @@ def query(text_or_cmd, force=False):
 
 
 
-def get_cached_or_refresh(type_, name, force=False):
+def get_cached_or_refresh(type_, name, force=False, variant=None):
     """机器人统一入口：只在用户发起查询时更新。
+
+    参数：type_ = "riven" / "item"；name = 中文/英文物品名；force = 是否强制刷新；
+          variant = 变体筛选常量（0洗/满级/光辉），非 None 时现查不缓存。
+    返回：result dict（served: fresh/cache/error）；刷新失败立即报错、重试交后台。
+    副作用：variant 为空时读写缓存；variant 非空时只发网络请求、不读写缓存。
 
     - 缓存未超过 WM_CACHE_MINUTES：直接回缓存（不联网）；
     - 超间隔 / 无缓存 / /报错 强制：先做一次联网刷新，成功写缓存后再回复，
@@ -1782,6 +1954,9 @@ def get_cached_or_refresh(type_, name, force=False):
     - 刷新失败：立即返回明确报错（不发旧数据），1/3/7 分钟重试交给后台线程，
       避免真实源失败时主线程卡 11 分钟、错过 QQ 被动回复的 5 分钟窗口。
     """
+    # 变体筛选组合太散，不进缓存，直接现查（与词条筛选同一理由）。
+    if variant:
+        return query_variant(type_, name, variant)
     # 中文输入 -> 翻成英文再查（始终以英文查 WM）；纯英文 -> 取中文展示名
     en_name, zh_disp, err = resolve_query_name(name)
     if err:
@@ -1849,6 +2024,9 @@ def wm_split_command_head(text, triggers):
     说明：连写分支按触发词长度降序匹配，避免 trans 抢先命中 translate；只放行 ASCII 缩写，
           中文触发词（紫卡/翻译/物品）紧贴中文名没有明确边界，且「紫卡分析」是独立功能，
           误拆会抢走它的查询，故中文触发词仍要求空格；有空格时按首 token 精确匹配，行为不变。
+          连写剩余部分以小写 ASCII 字母开头时视为非指令（如 wmr 的 r、wmz 的 z——群友本意
+          不是查询，不该被 wm 前缀吃掉当成物品查）；合法连写的名字首字母大写或为中文（如
+          wmBoltor / zk凤殁）。
     """
     raw = (text or "").strip()
     low = raw.lower()
@@ -1864,7 +2042,11 @@ def wm_split_command_head(text, triggers):
     for head in sorted(triggers, key=len, reverse=True):
         # 仅 ASCII 缩写支持无空格连写；中文触发词必须空格分隔（见上「说明」）。
         if head.isascii() and low.startswith(head) and len(raw) > len(head):
-            return head, raw[len(head):].strip()
+            name = raw[len(head):].strip()
+            # 剩余以小写 ASCII 字母开头 = 非指令缩写（wmr/wmz），不当连写拆。
+            if name[:1].isascii() and name[:1].islower():
+                continue
+            return head, name
     return None, raw
 
 
@@ -1898,9 +2080,13 @@ def parse_command(text):
         return {"type": "translate", "name": name, "force": force}
     for p in ("紫卡", "riven", "card", "物品", "item"):
         name = re.sub(rf"^{p}\s*", "", name, flags=re.I).strip()
+    # 变体修饰词（0洗 / 满级）：剥出来作为筛选条件，名字只留本体。
+    name, variant = parse_variant(name)
     if not name:
         return None
     cmd = {"type": type_, "name": name, "force": force}
+    if variant:
+        cmd["variant"] = variant
     if type_ == "riven":
         # 词条简写只对紫卡有意义：拆出武器名与词条组，命令本身仍按武器查。
         weapon_name, stat_groups, stat_label = split_riven_stat_filter(name)

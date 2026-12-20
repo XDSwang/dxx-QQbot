@@ -917,6 +917,9 @@ def make_handler(allowed_groups=None, allow_all=False, groups_file=None,
             # 带词条筛选：组合太散不宜进缓存，每次现查（拍卖价格时效优先）
             result = wm.query_riven_filtered(cmd["name"], cmd["stat_groups"],
                                              cmd.get("stat_label", ""))
+        elif cmd.get("variant"):
+            # 变体筛选（0洗紫卡 / 满级赋能 / 光辉遗物）：现查不缓存。
+            result = wm.query_variant(cmd["type"], cmd["name"], cmd["variant"])
         elif cmd.get("force"):
             # /报错：强制忽略缓存重查一次（同样是单次尝试 + 失败立即报错，不卡 11 分钟）
             result = wm.get_cached_or_refresh(cmd["type"], cmd["name"], force=True)

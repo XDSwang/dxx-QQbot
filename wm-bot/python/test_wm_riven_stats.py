@@ -103,11 +103,75 @@ class TestParseCommand(unittest.TestCase):
         self.assertIsNone(head)
         self.assertEqual(qq_common.is_wm_command("紫卡分析"), False)
 
+    def test_non_command_abbrev_stays_silent(self):
+        # wmr / wmz 不是合法指令：不能被 wm 前缀吃掉当成物品查（群友本意是聊天/别的写法）。
+        for s in ("wmr 0洗托里德", "wmr0洗杀格", "wmz xxx", "赋能", "满级搜索", "搜索"):
+            self.assertFalse(qq_common.is_wm_command(s), s)
+        # 合法连写（名字首字母大写或中文）不受影响
+        for s in ("zk凤殁", "wmBoltor", "translate凤殁", "zk 托里德", "wm 托里德"):
+            self.assertTrue(qq_common.is_wm_command(s), s)
+
     def test_joined_uses_longest_ascii_head(self):
         # translate 与 trans 并存时取最长，避免 trans 抢先命中
         head, name = wm.wm_split_command_head("translate凤殁", qq_common.WORD_TRIGGERS)
         self.assertEqual(head, "translate")
         self.assertEqual(name, "凤殁")
+
+
+class TestWholeWordLexicon(unittest.TestCase):
+    def test_short_abbrev_not_hit_inside_riven_name(self):
+        # 紫卡名 Cori-cronican 里的 cr 不能被裸子串当成「星币」缩写抢走整串翻译。
+        # 中文武器名子串匹配应正常命中 Dual Toxocyst。
+        self.assertEqual(wm.resolve_query_name("毒囊双枪 Cori-cronican")[0], "Dual Toxocyst")
+        self.assertEqual(wm.resolve_query_name("毒囊双枪 Feva-toxido")[0], "Dual Toxocyst")
+
+    def test_short_abbrev_still_hits_as_standalone_word(self):
+        # 独立输入 cr 仍应命中星币（完整词匹配，不误伤正常缩写查询）
+        self.assertEqual(wm.lookup_i18n("cr")["en"], "cr")
+        self.assertEqual(wm.lookup_i18n("cr")["zh"], "星币")
+
+    def test_hyphen_weapon_name_still_hits(self):
+        # 自带连字符的武器名不能被完整词匹配破坏
+        self.assertEqual(wm.lookup_i18n("mk1-braton")["en"], "MK1-Braton")
+
+    def test_prime_suffix_not_truncated(self):
+        # Prime 后缀不能被基础名截胡
+        self.assertEqual(wm.lookup_i18n("螺钉步枪Prime")["en"], "Boltor Prime")
+
+    def test_zk_riven_name_with_variant(self):
+        # 图中形态：zk 0洗 武器名+紫卡名 → 解析出武器 + reroll0 变体，翻译到正确武器
+        cmd = wm.parse_command("zk 0洗 毒囊双枪 Cori-cronican")
+        self.assertEqual(cmd["type"], "riven")
+        self.assertEqual(cmd["variant"], "reroll0")
+        self.assertEqual(wm.resolve_query_name(cmd["name"])[0], "Dual Toxocyst")
+
+
+class TestRivenWeaponName(unittest.TestCase):
+    def test_english_riven_name_stripped(self):
+        # 全英文武器名+紫卡名：紫卡名无翻译，应剥掉只留武器名（否则 slug 拼错 → HTTP 400）
+        for text, want in (("Torid Riven", "Torid"),
+                           ("Dual Toxocyst Cori-cronican", "Dual Toxocyst"),
+                           ("Torid-Riven", "Torid"),
+                           ("Dual Toxocyst Feva-toxido", "Dual Toxocyst")):
+            en, zh, err = wm.resolve_riven_weapon_name(text)
+            self.assertIsNone(err, text)
+            self.assertEqual(en, want, text)
+            self.assertEqual(wm.riven_slug(en), wm.riven_slug(want), text)
+
+    def test_chinese_form_unchanged(self):
+        # 中文武器名+紫卡名形态保持原行为（翻译阶段靠子串命中已能剥紫卡名）
+        self.assertEqual(wm.resolve_riven_weapon_name("毒囊双枪 Cori-cronican")[0],
+                         "Dual Toxocyst")
+
+    def test_multiword_weapon_still_whole(self):
+        # 合法多词武器名靠最长命中整体保住，不被基础名截胡
+        self.assertEqual(wm.resolve_riven_weapon_name("Boltor Prime Set")[0],
+                         "Boltor Prime Set")
+
+    def test_item_path_not_regressed(self):
+        # 物品查询路径必须原样：Torid Prime 不能被基础名截胡成 Torid
+        self.assertEqual(wm.resolve_query_name("Torid Prime")[0], "Torid Prime")
+        self.assertEqual(wm.resolve_query_name("Boltor Prime Set")[0], "Boltor Prime Set")
 
 
 class TestWmItemsLexicon(unittest.TestCase):
@@ -307,6 +371,71 @@ class TestReplyText(unittest.TestCase):
         text = wm.reply_body(result)
         self.assertIn("筛选：双爆+多", text)
         self.assertIn("没有同时满足全部词条的挂单", text)
+
+
+class TestVariantFilter(unittest.TestCase):
+    """变体筛选（0洗紫卡 / 满级赋能 / 光辉遗物）离线单测。"""
+
+    def setUp(self):
+        self._old_source = wm.SOURCE
+        self._old_http = wm.http_get
+        wm.SOURCE = "live"
+
+    def tearDown(self):
+        wm.SOURCE = self._old_source
+        wm.http_get = self._old_http
+
+    def test_parse_variant(self):
+        self.assertEqual(wm.parse_variant("0洗托里德"), ("托里德", "reroll0"))
+        self.assertEqual(wm.parse_variant("满级 Energize"), ("Energize", "rank5"))
+        self.assertEqual(wm.parse_variant("托里德"), ("托里德", None))
+
+    def test_parse_command_variant(self):
+        self.assertEqual(wm.parse_command("zk 0洗 托里德"),
+                         {"type": "riven", "name": "托里德", "force": False, "variant": "reroll0"})
+        self.assertEqual(wm.parse_command("wm 满级 Energize"),
+                         {"type": "item", "name": "Energize", "force": False, "variant": "rank5"})
+
+    def test_order_matches_variant(self):
+        self.assertTrue(wm._order_matches_variant({"rank": 5}, "rank5"))
+        self.assertFalse(wm._order_matches_variant({"rank": 0}, "rank5"))
+        self.assertTrue(wm._order_matches_variant({"subtype": "radiant"}, "rank5", True))
+        self.assertFalse(wm._order_matches_variant({"subtype": "intact"}, "rank5", True))
+
+    def test_fetch_riven_reroll0(self):
+        def auction(price, rerolls, status="ingame"):
+            a = _auction(price, [])
+            a["item"]["re_rolls"] = rerolls
+            a["owner"]["status"] = status
+            return a
+        wm.http_get = lambda path, params=None: {"payload": {"auctions": [
+            auction(100, 0), auction(80, 5), auction(90, 0),
+        ]}}
+        r = wm.fetch_riven("braton", variant="reroll0")
+        self.assertEqual(r["count"], 2)
+        self.assertEqual([o["price"] for o in r["orders"]], [90, 100])
+        self.assertIn("0洗", r["filterNote"])
+
+    def test_fetch_item_rank5(self):
+        def order(rank, price, status="ingame"):
+            return {"type": "sell", "platinum": price, "rank": rank, "quantity": 1,
+                    "user": {"ingameName": "s", "status": status, "lastSeen": None}}
+        wm.http_get = lambda path, params=None: {"data": [order(0, 9), order(5, 99), order(5, 100)]}
+        r = wm.fetch_item("arcane_energize", variant="rank5")
+        self.assertEqual(r["count"], 2)
+        self.assertEqual(sorted(o["price"] for o in r["orders"]), [99, 100])
+        self.assertIn("满级", r["filterNote"])
+
+    def test_fetch_item_relic_radiant_offline_fallback(self):
+        def order(subtype, price):
+            return {"type": "sell", "platinum": price, "subtype": subtype, "quantity": 1,
+                    "user": {"ingameName": "s", "status": "offline", "lastSeen": None}}
+        wm.http_get = lambda path, params=None: {"data": [order("intact", 5), order("radiant", 20)]}
+        r = wm.fetch_item("axi_a1_relic", variant="rank5")
+        self.assertEqual(r["price"], 20)
+        self.assertTrue(r.get("offlineOnly"))
+        self.assertIn("光辉", r["filterNote"])
+        self.assertIn("离线", r["filterNote"])
 
 
 if __name__ == "__main__":
