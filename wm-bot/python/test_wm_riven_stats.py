@@ -438,5 +438,53 @@ class TestVariantFilter(unittest.TestCase):
         self.assertIn("离线", r["filterNote"])
 
 
+class TestItemPartsName(unittest.TestCase):
+    def test_guardian_parts_chinese_resolved(self):
+        # 守护部件中文名为空、口语"头部/机体/系统"与词库不一致，须反查到真实部件条目
+        for text, want in (("死亡魔方 头部", "Dethcube Prime Cerebrum"),
+                           ("死亡魔方 机体", "Dethcube Prime Carapace"),
+                           ("死亡魔方 系统", "Dethcube Prime Systems"),
+                           ("死亡魔方 外壳", "Dethcube Prime Carapace"),
+                           ("搬运者 Prime 头部", "Carrier Prime Cerebrum")):
+            en, zh, err = wm.resolve_query_name(text)
+            self.assertIsNone(err, text)
+            self.assertEqual(en, want, text)
+
+    def test_warframe_and_weapon_parts_resolved(self):
+        # 战甲部件"头部"→neuroptics、武器部件"蓝图/枪管"须命中，不再只留主体
+        for text, want in (("Ash Prime 头部", "Ash Prime Neuroptics"),
+                           ("Boltor Prime 蓝图", "Boltor Prime Blueprint"),
+                           ("Boltor Prime 枪管", "Boltor Prime Barrel")):
+            self.assertEqual(wm.resolve_query_name(text)[0], want, text)
+
+    def test_mixed_zh_en_form(self):
+        # 中英混排"死亡魔方Prime 头部"同样能命中
+        self.assertEqual(wm.resolve_query_name("死亡魔方Prime 头部")[0],
+                         "Dethcube Prime Cerebrum")
+
+    def test_no_part_word_falls_back(self):
+        # 无部件词时回退原逻辑，普通物品名零回归
+        for text, want in (("Torid Prime", "Torid Prime"),
+                           ("Boltor Prime Set", "Boltor Prime Set"),
+                           ("死亡魔方", "Dethcube"),
+                           ("毒囊双枪 Cori-cronican", "Dual Toxocyst"),
+                           ("系统重划", "System Reroute")):
+            self.assertEqual(wm.resolve_query_name(text)[0], want, text)
+
+    def test_existing_zh_parts_unchanged(self):
+        # 词库已有中文名的部件保持原行为
+        for text, want in (("Ash Prime 机体", "Ash Prime Chassis"),
+                           ("Ash Prime 系统", "Ash Prime Systems"),
+                           ("Ash Prime 头部神经光元", "Ash Prime Neuroptics")):
+            self.assertEqual(wm.resolve_query_name(text)[0], want, text)
+
+    def test_part_slug_no_set_suffix(self):
+        # 部件条目已带部件词，slug 候选不应再拼 _set 多发一次请求
+        self.assertEqual(wm.item_slug_candidates("Dethcube Prime Cerebrum"),
+                         ["dethcube_prime_cerebrum"])
+        self.assertEqual(wm.item_slug_candidates("Ash Prime Chassis"),
+                         ["ash_prime_chassis"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -721,12 +721,104 @@ def translate_en_to_zh(en):
     v = lookup_i18n(en)
     return v.get("zh") if v else None
 
+# 中文部件词 → 英文部件词候选（词库反查用；多候选覆盖战甲/守护用词差异）。
+# 词库里部件条目的中文名常为空或与口语不一致（如"头部" vs "头部神经光元"），
+# 整串翻译只会命中武器本名、丢掉部件，故按"主体名 + 部件词"拆开反查真实条目。
+ZH_PART_WORDS = {
+    "头部神经光元": ("neuroptics", "cerebrum"),
+    "头部": ("neuroptics", "cerebrum"),
+    "神经光元": ("neuroptics", "cerebrum"),
+    "机体": ("chassis", "carapace"),
+    "外壳": ("carapace", "chassis"),
+    "壳甲": ("carapace", "chassis"),
+    "系统": ("systems",),
+    "蓝图": ("blueprint",),
+    "设计图": ("blueprint",),
+    "枪管": ("barrel",),
+    "机匣": ("receiver",),
+    "枪托": ("stock",),
+    "握把": ("grip", "handle"),
+    "刀刃": ("blade",),
+    "剑柄": ("hilt",),
+    "护手": ("guard",),
+    "装饰": ("ornament",),
+    "上肢体": ("upper_limb",),
+    "下肢体": ("lower_limb",),
+    "圆盘": ("disc",),
+    "弓弦": ("string",),
+    "套装": ("set",),
+    "全套": ("set",),
+}
+# 英文部件词（供纯英文/中英混排输入按完整词识别部件）。
+PART_EN_WORDS = ("cerebrum", "carapace", "chassis", "neuroptics", "systems",
+                 "blueprint", "barrel", "receiver", "stock", "grip", "handle",
+                 "blade", "hilt", "guard", "ornament", "upper_limb", "lower_limb",
+                 "disc", "string", "set")
+
+
+def resolve_item_parts_name(name):
+    """作用：把"物品名 + 部件词"归一为词库里真实存在的完整部件条目英文名。
+
+    参数：name = 用户输入（中文/英文，武器或战甲名后跟部件词，如"死亡魔方 头部"）。
+    返回：(英文部件条目名, 中文展示名, None)；无部件词或词库反查不到部件条目时
+          返回 (None, None, None)，由调用方回退原逻辑。
+    副作用：无，只读本地 i18n 词库，不发网络请求。
+    说明：中文部件词常与词库中文名不一致（"头部" vs "头部神经光元"，且守护部件
+          中文名为空），整串翻译只命中武器本名丢部件；这里剥出部件词、主体翻英文，
+          再按"主体英文名 + 部件英文词"在词库键上反查真实条目，查不到就回退，
+          保证普通物品名（如 Torid Prime / 系统重划）零回归。
+    """
+    name = (name or "").strip()
+    low = name.lower()
+    part_ens = ()
+    body = None
+    # 中文部件词按长度降序取最长命中，避免"头部"抢在"头部神经光元"前
+    for zh in sorted(ZH_PART_WORDS, key=len, reverse=True):
+        if zh in low:
+            part_ens = ZH_PART_WORDS[zh]
+            body = low.replace(zh, " ", 1).strip()
+            break
+    if body is None:
+        # 英文部件词完整词命中（如 "Dethcube Cerebrum"），避免星币 cr 那种子串误命中
+        for en in PART_EN_WORDS:
+            if _whole_word_in(en, low):
+                part_ens = (en,)
+                body = re.sub(r"\b" + re.escape(en) + r"\b", " ", low).strip()
+                break
+    if not body:
+        return None, None, None
+    # 主体翻英文（中文走词库，英文原样）；翻译不出来就回退，不臆造条目
+    body_en = translate_zh_to_en(body) if is_cjk(body) else body
+    if not body_en:
+        return None, None, None
+    base = body_en.lower().strip()
+    # 词库反查：键以主体英文名打头、尾部含部件英文词（完整词），取最短（最精确）。
+    # "dethcube prime cerebrum" 这类带 prime 的条目也能命中，不必手工枚举 prime 位置。
+    entries = load_i18n().get("entries", {})
+    best = None
+    for k, v in entries.items():
+        kl = k.lower()
+        if not kl.startswith(base + " "):
+            continue
+        tail = kl[len(base) + 1:]
+        if any(_whole_word_in(pe, tail) for pe in part_ens):
+            if best is None or len(kl) < len(best[0]):
+                best = (kl, v.get("en") or k, v.get("zh"))
+    if not best:
+        return None, None, None
+    return best[1], best[2] or name, None
+
+
 def resolve_query_name(name):
     """把用户输入的名称归一为 (英文查询名, 中文展示名, 错误信息)。
     含中文 -> 查本地翻译表翻成英文；纯英文 -> 尝试取中文展示名（无则 None）。
     """
     name = (name or "").strip()
     if is_cjk(name):
+        # 部件词查询（"死亡魔方 头部"等）：先按真实部件条目反查，查不到再走原整串翻译。
+        part_en, part_zh, _ = resolve_item_parts_name(name)
+        if part_en:
+            return part_en, part_zh, None
         en = translate_zh_to_en(name)
         if not en:
             return None, None, (
@@ -1139,9 +1231,9 @@ def item_slug(name):
 
 # 名称里已经带部件 / 套装词时，不再补 _set 后缀（如 "Boltor Prime Blueprint"）。
 _PART_RE = re.compile(
-    r"\b(?:set|blueprint|bp|systems|chassis|neuroptics|barrel|receiver|stock|"
-    r"blade|handle|grip|hilt|guard|ornament|pouch|link|string|"
-    r"upper_limb|lower_limb|head|disc|star|套装|全套)\b", re.I)
+    r"\b(?:set|blueprint|bp|systems|chassis|neuroptics|cerebrum|carapace|"
+    r"barrel|receiver|stock|blade|handle|grip|hilt|guard|ornament|pouch|"
+    r"link|string|upper_limb|lower_limb|head|disc|star|套装|全套)\b", re.I)
 
 
 def item_slug_candidates(name):
