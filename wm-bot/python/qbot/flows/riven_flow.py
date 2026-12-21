@@ -70,6 +70,15 @@ def _grade_with_luper(parsed, our_score, weapon_en, weapon_category=None):
         if not result:
             return our_score, True
         grade = luper_actions.luper_actions_render(result, our_score, weapon_category)
+        # 富渲染：用接口完整字段生成分区分析行，挂在 grade 上供入口优先展示；
+        # 渲染失败不影响已有的简版评级，按降级处理只回简版。
+        try:
+            rich = luper_actions.luper_actions_render_rich(
+                result, our_score, weapon_category)
+            if rich.get("lines"):
+                grade["rich_lines"] = rich["lines"]
+        except Exception:
+            pass
         return grade, False
     except Exception:
         return our_score, True
@@ -133,35 +142,55 @@ def riven_flow_analyze(ctx, text, image_url=None):
             price_note = "（wfm 价格源暂时不可用，用历史缓存参考）" if auctions else "（wfm 价格源暂时不可用，本次只有词条分析）"
     price = riven_actions.riven_actions_match_price(parsed, auctions, weapon_slug=weapon_slug)
 
-    lines = [
-        f"🌸 紫卡分析 · {weapon} {source_note}",
-        f"综合评分：{score['rank']}（{score['score']}/100）",
-        "词条评级：",
-    ]
-    lines.extend("  " + s for s in score["lines"])
-    # 外部评级的评价结论与协同建议（内置评级没有这两项）。
-    if score.get("verdict"):
-        lines.append(f"评价：{score['verdict']}")
-    for note in (score.get("notes") or [])[:2]:
-        lines.append(f"· {note}")
+    rich = score.get("rich_lines")
+    if rich:
+        # 接口数据完整：用官方分析页同款分区行（数值分析 / 综合评分 / 洗卡建议）。
+        lines = [f"🌸 紫卡分析 · {weapon} {source_note}"]
+        lines.extend(rich)
+    else:
+        # 降级：接口不可用或字段不全，沿用原来的简版评级文本。
+        lines = [
+            f"🌸 紫卡分析 · {weapon} {source_note}",
+            f"综合评分：{score['rank']}（{score['score']}/100）",
+            "词条评级：",
+        ]
+        lines.extend("  " + s for s in score["lines"])
+        if score.get("verdict"):
+            lines.append(f"评价：{score['verdict']}")
+        for note in (score.get("notes") or [])[:2]:
+            lines.append(f"· {note}")
     full, partial = price["full"], price["partial"]
+    price_lines = []
     if full["count"]:
         if full["count"] == 1:
-            lines.append(f"wfm 精确参考：同武器+全部词条命中 1 条，{full['median']} platinum")
+            price_lines.append(f"wfm 精确参考：同武器+全部词条命中 1 条，{full['median']} platinum")
         else:
-            lines.append(f"wfm 精确参考：同武器+全部词条命中 {full['count']} 条，"
-                         f"中位 {full['median']}，区间 {full['low']}~{full['high']} platinum")
+            price_lines.append(f"wfm 精确参考：同武器+全部词条命中 {full['count']} 条，"
+                               f"中位 {full['median']}，区间 {full['low']}~{full['high']} platinum")
     if partial["count"]:
-        lines.append(f"wfm 粗略参考：同武器+部分词条命中 {partial['count']} 条，"
-                     f"中位 {partial['median']}，区间 {partial['low']}~{partial['high']} platinum")
+        price_lines.append(f"wfm 粗略参考：同武器+部分词条命中 {partial['count']} 条，"
+                           f"中位 {partial['median']}，区间 {partial['low']}~{partial['high']} platinum")
     if not full["count"] and not partial["count"]:
         if price["weapon_count"]:
-            lines.append(f"wfm 累积池有 {price['weapon_count']} 张同武器，但词条都不匹配，暂无参考价")
+            price_lines.append(f"wfm 累积池有 {price['weapon_count']} 张同武器，但词条都不匹配，暂无参考价")
         else:
-            lines.append("wfm 累积池里还没抽到这把武器（全量接口每批 100 条、快照轮换，多用几次会积累更多）")
+            price_lines.append("wfm 累积池里还没抽到这把武器（全量接口每批 100 条、快照轮换，多用几次会积累更多）")
     if price_note:
-        lines.append(price_note)
+        price_lines.append(price_note)
+    if price_lines:
+        if rich:
+            lines.append("")
+            lines.append("价格参考")
+            lines.extend("  " + x for x in price_lines)
+        else:
+            lines.extend(price_lines)
     lines.append("价格仅供参考，挂单价不等于成交价")
+    if rich:
+        # 指令引导只用我们真实存在的 zk / WM，不搬别人机器人的「洗卡推荐/配卡指南」。
+        lines.append("")
+        lines.append("继续查询")
+        lines.append(f"  ZK {weapon}：查这把紫卡拍卖")
+        lines.append(f"  WM {weapon}：查成品/部件价格")
     if degraded:
         lines.append("（ℹ️ 外部评级源暂不可用，本次用内置评级）")
     return "\n".join(lines)

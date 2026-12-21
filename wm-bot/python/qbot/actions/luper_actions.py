@@ -113,3 +113,128 @@ def luper_actions_render(result, our_score, weapon_category=None):
     rank = "S" if score >= 90 else "A" if score >= 75 else "B" if score >= 55 else "C" if score >= 35 else "D"
     return {"score": score, "rank": rank, "lines": lines,
             "verdict": verdict, "notes": notes}
+
+
+def luper_actions_render_rich(result, our_score, weapon_category=None):
+    """作用：把 luper evaluate 的完整返回渲染成贴近官方分析页的分区文本（空行分块、
+    每块首行为分区标题），交给渲染层出卡片；展示只取接口真实字段，不臆造市场分 / 配卡图。
+
+    参数：
+      result = luper evaluate 返回的 dict（含 report/assessment/guidance 等原始字段）；
+      our_score = 我们自己的评分 dict（接口无数值品质时取它的 score 兜底）；
+      weapon_category = 武器类型，近战把 fire_rate 显示成「攻击速度」、枪械显示成「射速」。
+    返回：dict，含 score(int)、rank(str)、lines(list[str]，已分好区，空行分隔)；
+          接口字段不全时对应分区不输出，整条仍可用。
+    副作用：无（纯字段读取与字符串拼装，不发请求、不写文件）。
+    说明：数值分析的「区间下限/均值/偏离/区间上限」取自 report.rows[].theory
+          （接口实测与官方分析页一致）；偏离% 是当前值相对均值的差，偏低写「低」、
+          偏高写「高」，与官方页同口径。综合评分取 assessment 的 quality(数值品质)/
+          fit(适配度)/negativeCost(负面代价)；接口没给市场分与配卡方案，故不输出这两项，
+          避免编造误导。
+    """
+    weapon = (result.get("weapon") or {})
+    wname = weapon.get("name") or ""
+    wen = weapon.get("english") or ""
+    blocks = []
+
+    # ① 数值分析：每条词条的实测值 + 理论均值/区间 + 在区间中的位置。
+    rows = ((result.get("report") or {}).get("rows") or [])
+    stat_lines = []
+    for row in rows:
+        name = row.get("name") or row.get("id") or ""
+        rid = row.get("id") or ""
+        if weapon_category is not None and (
+                rid == "fire_rate_/_attack_speed" or "射速" in str(name)
+                or "攻击速度" in str(name)):
+            name = "攻击速度" if weapon_category == "melee" else "射速"
+        unit = row.get("unit") or ""
+        original = (row.get("original") or {}).get("value")
+        theory = row.get("theory") or {}
+        lo, mid, hi = theory.get("min"), theory.get("mid"), theory.get("max")
+        if original is None:
+            continue
+        if unit == "multiply":
+            val_txt = "x%.2f" % float(original)
+            rng_txt = "x%.2f 均值 x%.2f" % (float(lo), float(mid)) if None not in (lo, mid) else ""
+            max_txt = "x%.2f" % float(hi) if hi is not None else ""
+        else:
+            val_txt = "%+.1f%%" % float(original)
+            # 图片口径：区间下限 均值 区间中位 偏离% 区间上限；偏离% 是当前值
+            # 相对均值的差（当前偏低写「低」、偏高写「高」），不是区间边界绝对值。
+            rng_txt = "%.1f%% 均值 %.1f%%" % (float(lo), float(mid)) if None not in (lo, mid) else ""
+            max_txt = "%.1f%%" % float(hi) if hi is not None else ""
+        if None not in (lo, mid) and mid:
+            delta = (float(original) - float(mid)) / float(mid) * 100
+            word = "高" if delta >= 0 else "低"
+            rng_txt += " %s %.1f%%" % (word, abs(delta))
+        if max_txt:
+            rng_txt += " " + max_txt
+        line = "%s %s" % (name, val_txt)
+        if rng_txt:
+            line += " | " + rng_txt
+        stat_lines.append(line)
+    if stat_lines:
+        head = "紫卡数值分析"
+        if wname or wen:
+            head += " · " + "/".join(x for x in (wname, wen) if x)
+        blocks.append(head)
+        blocks.extend(stat_lines)
+        blocks.append("")  # 空行分块，渲染层据此切分区
+
+    # ② 综合评分：只取接口给的维度，缺哪项不显示哪项。
+    assess = result.get("assessment") or {}
+    q = assess.get("quality")
+    fit = assess.get("fit")
+    neg = assess.get("negativeCost")
+    grade = assess.get("grade")
+    parts = []
+    if isinstance(q, (int, float)):
+        parts.append("数值品质 %s" % int(q))
+    if isinstance(fit, (int, float)):
+        parts.append("适配度 %s" % int(fit))
+    if isinstance(neg, (int, float)):
+        parts.append("负面代价 %s" % int(neg))
+    overall = q if isinstance(q, (int, float)) else result.get("score")
+    if overall is None:
+        overall = our_score.get("score", 0)
+    rank = grade if grade else (
+        "S" if overall >= 90 else "A" if overall >= 75 else "B" if overall >= 55
+        else "C" if overall >= 35 else "D")
+    parts.append("综合 %s（%s）" % (rank, int(overall)))
+    score_lines = ["  " + " / ".join(parts)]
+    headline = assess.get("headline")
+    if headline:
+        score_lines.append("  " + str(headline))
+    blocks.append("紫卡综合评分")
+    blocks.extend(score_lines)
+    blocks.append("")
+
+    # ③ 洗卡建议：只取接口 reroll 的保留/补齐/建议，不臆造配卡图。
+    reroll = (result.get("guidance") or {}).get("reroll") or {}
+    keep = reroll.get("keep") or []
+    missing = reroll.get("missing") or []
+    improve = reroll.get("improve") or ""
+    advice = []
+    if keep:
+        advice.append("  建议保留：" + "、".join(str(x) for x in keep))
+    if missing:
+        advice.append("  可补词条：" + "、".join(str(x) for x in missing))
+    if improve:
+        advice.append("  " + str(improve))
+    if advice:
+        blocks.append("洗卡建议")
+        blocks.extend(advice)
+        blocks.append("")
+
+    # ④ 提示：接口明确「不是强度/市场价值」的口径，写清避免误读。
+    note = result.get("scoreNote")
+    if note:
+        blocks.append("  " + str(note))
+        blocks.append("")
+
+    score = overall if isinstance(overall, (int, float)) else 0
+    rank = str(rank)
+    # 去掉末尾空行，避免渲染层多出空块。
+    while blocks and blocks[-1] == "":
+        blocks.pop()
+    return {"score": int(score), "rank": rank, "lines": blocks}
