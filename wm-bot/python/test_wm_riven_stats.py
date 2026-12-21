@@ -486,5 +486,73 @@ class TestItemPartsName(unittest.TestCase):
                          ["ash_prime_chassis"])
 
 
+class TestRelatedQueryHints(unittest.TestCase):
+    """相关查法提示：查询成功/失败都给同主体其他可查条目，紫卡与不相干输入零回归。"""
+
+    def test_hint_on_hit_same_body_parts(self):
+        # 命中部件后提示同主体其他部件/蓝图，且排除当前条目本身
+        hints = wm.related_query_hints("Dethcube Prime Cerebrum")
+        text = "\n".join(hints)
+        self.assertIn("相关查法", text)
+        self.assertIn("Dethcube Prime Blueprint", text)
+        self.assertIn("Dethcube Prime Carapace", text)
+        self.assertNotIn("· WM Dethcube Prime Cerebrum\n", text)  # 当前条目不重复提示
+
+    def test_hint_same_part_first(self):
+        # 最接近的相关性：同部件蓝图排在整机之前
+        hints = wm.related_query_hints("Ash Prime Chassis")
+        first = next(x for x in hints if x.startswith("  · "))
+        self.assertIn("Chassis Blueprint", first)
+
+    def test_hint_on_miss口语词(self):
+        # 查不到时口语词也能定位主体给例子
+        hints = wm.related_query_hints("死亡魔方 脑壳")
+        self.assertIn("Dethcube Prime", "\n".join(hints))
+
+    def test_hint_on_miss_typo(self):
+        # 查不到时拼错英文名也能定位主体
+        hints = wm.related_query_hints("Dethcube Prime Cerebrumm")
+        self.assertIn("Dethcube Prime Cerebrum", "\n".join(hints))
+
+    def test_no_hint_for_irrelevant(self):
+        # 完全不相干的输入不给提示（不瞎猜）
+        self.assertEqual(wm.related_query_hints("asdfghjklxyz"), [])
+
+    def test_error_reply_appends_hint(self):
+        # 失败回复末尾追加提示（permanent 分支 + raw 注入）
+        r = {"served": "error", "entry": None, "error": True, "permanent": True,
+             "errorMsg": "未收录「死亡魔方 脑壳」", "raw": "死亡魔方 脑壳"}
+        text = wm.format_reply(r)
+        self.assertIn("未收录", text)
+        self.assertIn("相关查法", text)
+
+    def test_error_reply_no_hint_irrelevant(self):
+        # 失败但输入不相干：只回报错、不附提示
+        r = {"served": "error", "entry": None, "error": True, "permanent": True,
+             "errorMsg": "未收录", "raw": "zzzznotaword"}
+        self.assertNotIn("相关查法", wm.format_reply(r))
+
+    def test_riven_reply_no_hint(self):
+        # 紫卡查询不附部件提示（部件与拍卖无关）
+        import time
+        entry = {"type": "riven", "name": "Dethcube Prime Cerebrum",
+                 "ts": int(time.time() * 1000), "lastUpdated": "2026-12-21",
+                 "data": {"totalCount": 1, "orders": [],
+                          "stats": {"ingame": 1, "online": 0}, "stats_ref": {}}}
+        r = {"served": "cache", "entry": entry, "en": "Dethcube Prime Cerebrum"}
+        self.assertNotIn("相关查法", wm.format_reply(r))
+
+    def test_item_reply_has_hint(self):
+        # 物品查询成功：正文带提示（卡片路径 reply_body 同样带）
+        import time
+        entry = {"type": "item", "name": "Dethcube Prime Cerebrum",
+                 "ts": int(time.time() * 1000), "lastUpdated": "2026-12-21",
+                 "data": {"totalCount": 1, "orders": [],
+                          "stats": {"ingame": 0, "online": 0}, "stats_ref": {}}}
+        r = {"served": "cache", "entry": entry, "en": "Dethcube Prime Cerebrum"}
+        self.assertIn("相关查法", wm.format_reply(r))
+        self.assertIn("相关查法", wm.reply_body(r))
+
+
 if __name__ == "__main__":
     unittest.main()

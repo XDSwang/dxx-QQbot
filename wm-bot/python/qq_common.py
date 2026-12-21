@@ -926,6 +926,9 @@ def make_handler(allowed_groups=None, allow_all=False, groups_file=None,
         else:
             # 缓存未超间隔直接回；超间隔先刷新缓存再回复（绝不发几天前的旧缓存）
             result = wm.get_cached_or_refresh(cmd["type"], cmd["name"])
+        # 注入用户原始输入：查不到时据此给最接近的"相关查法"提示（拼错/口语词也能定位）。
+        if isinstance(result, dict) and cmd.get("name"):
+            result["raw"] = cmd["name"]
         return _wm_reply(result, ctx, force_img, force_txt)
 
     return handler

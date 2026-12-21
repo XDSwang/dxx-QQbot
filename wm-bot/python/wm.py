@@ -2200,6 +2200,74 @@ STATUS_RGB = {
 # ----------------------------- 回复格式化 -----------------------------
 
 
+def related_query_hints(seed):
+    """作用：按名称从词库反查同主体的其他可查条目，生成"相关查法"提示行。
+
+    参数：seed = 用户输入的物品名（中文/英文，可带部件词）；成功时也可传命中的英文名。
+    返回：提示行 list[str]（首行是标题）；无相关条目返回 []。
+    副作用：无，只读本地 i18n 词库，不发网络请求。
+    说明：查询失败时 seed 是用户原始输入（可能拼错/中文翻不出），靠词库中文片段
+          包含匹配 + 英文前缀逐级缩短定位主体，保证"查不到也有相近查法可提示"。
+    """
+    seed = (seed or "").strip()
+    if not seed:
+        return []
+    entries = load_i18n().get("entries", {})
+    if not entries:
+        return []
+    en, _, _ = resolve_query_name(seed)
+    if not en:
+        # 中文翻不出：取词库里被 seed 包含的最长中文名，锁定最接近的主体条目。
+        best_zh = ""
+        for k, v in entries.items():
+            zh = v.get("zh") or ""
+            if zh and zh in seed and len(zh) > len(best_zh):
+                best_zh = zh
+                en = v.get("en") or k
+    if not en:
+        return []
+    toks = en.split()
+    if not toks:
+        return []
+    # 剥末尾部件词得到主体；再逐级缩短前缀兜底（部件词拼错也能定位到主体）。
+    part_set = set(PART_EN_WORDS)
+    bases = []
+    cut = len(toks)
+    while cut > 1 and toks[cut - 1].lower() in part_set:
+        cut -= 1
+    bases.append(" ".join(toks[:cut]))
+    for n in range(len(toks) - 1, 0, -1):
+        bases.append(" ".join(toks[:n]))
+    current = en.lower()
+    seed_words = set(t.lower() for t in toks)
+    # 当前条目的部件词（末尾被剥掉的词）：同部件的其他形态（如蓝图）相关性最高。
+    cur_parts = set(t.lower() for t in toks[cut:])
+    cands = []
+    for base in bases:
+        bl = base.lower()
+        for k, v in entries.items():
+            kl = k.lower()
+            if not (kl == bl or kl.startswith(bl + " ")):
+                continue
+            ev = v.get("en") or k
+            if ev.lower() == current:
+                continue
+            ev_words = set(ev.lower().split())
+            shared = len(seed_words & ev_words)
+            # 同部件优先（共享被剥掉的部件词），其次共享词多者优先，最后字母序。
+            same_part = 1 if cur_parts & ev_words else 0
+            cands.append((-same_part, -shared, ev, v.get("zh")))
+        if cands:
+            break
+    if not cands:
+        return []
+    cands.sort(key=lambda x: (x[0], x[1], x[2].lower()))
+    lines = ["── 相关查法（同一物品还能这样查）──"]
+    for _, _, ev, zh in cands[:5]:
+        lines.append(f"  · WM {ev}" + (f" / {zh}" if zh and zh != ev else ""))
+    return lines
+
+
 def _reply_en_zh(result, entry):
     en = result.get("en") or entry.get("name") or ""
     zh = result.get("zh") or entry.get("zh") or translate_en_to_zh(en)
@@ -2257,6 +2325,10 @@ def _body_lines(result, entry):
         src = entry.get("source", "") or "https://warframe.market"
         stamp += f" · 来源：{src}"
     lines.append(stamp)
+    # 物品查询成功后附同主体其他可查条目（部件/蓝图/成品），引导用户换关键词查。
+    # 紫卡查询不附（部件提示与拍卖无关）。
+    if entry.get("type") == "item":
+        lines += related_query_hints(result.get("en") or entry.get("name") or "")
     return lines
 
 
@@ -2369,10 +2441,15 @@ def format_reply(result):
     if result.get("served") == "error":
         if result.get("permanent"):
             # 物品名不对：说清怎么改，不要伪装成「暂时查不到」、也别让人空等后台重试
-            return f"⚠️ {result.get('errorMsg', '物品名无法识别')}"
-        tip = ("已在后台按 1/3/7 分钟自动重试，稍后重发同一条指令即可拿到最新结果。"
-               if result.get('retrying') else "请稍后重试，或发送 /报错 强制再查一次。")
-        return f"⚠️ 暂时查不到最新数据（{result.get('errorMsg', '未知错误')}）。{tip}"
+            text = f"⚠️ {result.get('errorMsg', '物品名无法识别')}"
+        else:
+            tip = ("已在后台按 1/3/7 分钟自动重试，稍后重发同一条指令即可拿到最新结果。"
+                   if result.get('retrying') else "请稍后重试，或发送 /报错 强制再查一次。")
+            text = f"⚠️ 暂时查不到最新数据（{result.get('errorMsg', '未知错误')}）。{tip}"
+        # 查不到也给相关查法：用用户原始输入定位最接近的可查条目（如拼错/口语词）。
+        hint_seed = result.get("raw") or result.get("en") or ""
+        hints = related_query_hints(hint_seed)
+        return text + ("\n\n" + "\n".join(hints) if hints else "")
     entry = result.get("entry")
     if not entry:
         return "（无数据）"
