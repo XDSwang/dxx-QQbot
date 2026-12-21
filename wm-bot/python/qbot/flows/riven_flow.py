@@ -190,7 +190,10 @@ def riven_flow_analyze(ctx, text, image_url=None):
         lines.append("")
         lines.append("继续查询")
         lines.append(f"  ZK {weapon}：查这把紫卡拍卖")
-        lines.append(f"  WM {weapon}：查成品/部件价格")
+        # WM 查的是物品（成品/部件/机体）；紫卡名（如 Cori-cronican）不是物品名，
+        # 带上会被 resolve_query_name 剥掉、实际仍查武器本体，反让人以为能查到那张
+        # 紫卡，故 WM 行只用武器本体名 weapon_zh（无中文名时回退到 weapon）。
+        lines.append(f"  WM {parsed.get('weapon_zh') or weapon}：查成品/部件价格")
     if degraded:
         lines.append("（ℹ️ 外部评级源暂不可用，本次用内置评级）")
     return "\n".join(lines)
