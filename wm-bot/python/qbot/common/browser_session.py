@@ -32,15 +32,37 @@ def _xvfb_socket(display):
     return Path(tempfile.gettempdir()) / ".X11-unix" / ("X" + display.lstrip(":"))
 
 
+def _xvfb_running(display):
+    """确认 Xvfb 进程真的在跑（按 DISPLAY 号匹配进程，不只看 socket 文件）。
+
+    参数 display: 显示号，如 ':99'。
+    返回: True 表示该显示号的 Xvfb 进程活着；False 表示没跑。
+    副作用: 无（只读进程表）。
+    """
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "args"],
+                             capture_output=True, text=True, timeout=5).stdout or ""
+    except Exception:
+        return False
+    for line in out.splitlines():
+        parts = line.split()
+        # 命中「/Xvfb :99 ...」且确实是 Xvfb 可执行（排除 grep 自身 / 本行）。
+        if len(parts) >= 2 and parts[0].endswith("Xvfb") and parts[1] == display:
+            return True
+    return False
+
+
 def start_xvfb(display=DISPLAY):
-    """启动 Xvfb 虚拟显示（幂等：已在跑则复用，不重复起）。
+    """启动 Xvfb 虚拟显示（幂等：进程真在跑才复用，不只看残留 socket）。
 
     参数 display: 显示号，如 ':99'。
     返回: Popen 对象（本次新起）；已在跑返回 None。
     副作用: 后台起一个 Xvfb 进程；socket 文件由 Xvfb 自己创建。
+    前置条件: 进程被强杀后 socket 文件会残留，必须按进程判定，不能只信 socket 存在。
     """
-    if _xvfb_socket(display).exists():
+    if _xvfb_running(display):
         return None
+    # 进程没跑但 socket 残留：Xvfb 启动时自己会清理同名 socket，这里不手动删（避免误删在用的）。
     return subprocess.Popen(
         ["Xvfb", display, "-screen", "0", "1280x1024x24", "-nolisten", "tcp"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

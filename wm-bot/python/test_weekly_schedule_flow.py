@@ -91,6 +91,16 @@ class TestDescentsFlow(unittest.TestCase):
         self.assertTrue(self.out.exists())
         stop.assert_called_once_with([chrome, xvfb])
 
+    def test_xvfb_socket_leftover_still_starts(self):
+        # 进程被强杀后 socket 残留：_xvfb_running 必须返回 False，start_xvfb 才会重启。
+        with mock.patch.object(descents_rewards_flow.browser_session.subprocess, "run") as run:
+            run.return_value = mock.Mock(stdout="sh -c ps -A -o args\n")
+            self.assertFalse(descents_rewards_flow.browser_session._xvfb_running(":99"))
+        with mock.patch.object(descents_rewards_flow.browser_session, "_xvfb_running", return_value=False), \
+             mock.patch.object(descents_rewards_flow.browser_session.subprocess, "Popen") as popen:
+            descents_rewards_flow.browser_session.start_xvfb(":99")
+            popen.assert_called_once()
+
     def test_cleanup_even_on_fetch_error(self):
         # 抓页面抛异常：返回错误信息，但仍要清理浏览器进程
         xvfb, chrome = mock.Mock(), mock.Mock()
