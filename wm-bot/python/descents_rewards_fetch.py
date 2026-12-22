@@ -130,15 +130,25 @@ def fetch_html(port, timeout=60):
     try:
         send("Page.enable")
         send("Page.navigate", {"url": WIKI_URL})
+        ok_since = None
         for i in range(timeout):
             time.sleep(1)
             r = send("Runtime.evaluate", {
                 "expression": "document.documentElement.outerHTML",
                 "returnByValue": True})
             val = ((r.get("result") or {}).get("result") or {}).get("value") or ""
-            if "Week Of" in val and "请稍候" not in val and "Please wait" not in val:
+            passed = ("Week Of" in val and "请稍候" not in val
+                      and "Please wait" not in val)
+            if not passed:
+                continue
+            # 表格是流式渲染的：过了验证后再等表格行数足够（21 关）才返回，
+            # 否则可能只抓到前几行。连续 3 秒行数稳定在 >=20 才算完整。
+            rows = val.count("<tr")
+            if ok_since is None:
+                ok_since = time.time()
+            if rows >= 20 and time.time() - ok_since >= 3:
                 return val
-        raise RuntimeError("等待 Turnstile 超时（仍被拦）")
+        raise RuntimeError("等待 Turnstile / 表格完整 超时")
     finally:
         try:
             ws.close()
