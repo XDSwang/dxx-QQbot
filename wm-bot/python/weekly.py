@@ -36,6 +36,7 @@ import urllib.request
 from pathlib import Path
 
 import wm
+from qbot.common import weekly_schedule
 
 HERE = Path(__file__).resolve().parent
 DATA_DIR = HERE / "data"
@@ -261,21 +262,20 @@ def ensure_async():
 
 
 def _rewards_stale():
-    """当周奖励 JSON 是否该刷新（不存在或超过新鲜度）。
+    """当周奖励 JSON 是否该刷新（按共用的「每周一 08:00 窗口」判断）。
 
     参数：无。
-    返回：True 表示需要抓；False 表示还新鲜。
+    返回：True 表示需要抓；False 表示本周已更新过。
     副作用：无（只读文件时间）。
     """
     path = _rewards_file()
     try:
         d = json.loads(path.read_text(encoding="utf-8"))
-        age = time.time() - float(d.get("fetched_at") or 0)
+        last = float(d.get("fetched_at") or 0)
     except (OSError, ValueError, TypeError):
         return True
-    # 默认 24 小时抓一次；每周一变奖励，一天内不重复起浏览器
-    ttl = _env_num("WS_REWARDS_TTL_HOURS", 24.0) * 3600.0
-    return age >= ttl
+    # 时间点与所有每周任务共用 weekly_schedule：每周一 08:00 后更新一次，不重复起浏览器。
+    return weekly_schedule.is_weekly_due(last)
 
 
 def _fetch_rewards():
