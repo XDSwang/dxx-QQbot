@@ -21,13 +21,14 @@
   · 每周 / 周报          本周七项总览
   · 科研                深层科研 + 时光科研（关卡、偏差、变量）
   · 执刑官              执刑官猎杀（Boss、源力石、三节点）
-  · 沉沦之地            本周 21 关塔与每关奖励（普通 / 钢铁）
+  · 沉沦之地            本周 21 关塔与当周奖励（普通 / 钢铁，bot 自抓 wiki）
   · 钢铁商店            Teshin 荣誉商店 8 周循环
   · 回廊预告            普通 / 钢铁回廊本周与下周
   · 日历                1999 日历当季挑战与增益
 """
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -68,7 +69,7 @@ HELP_TEXT = (
     "  每周：每周 / 科研 / 执刑官 / 沉沦之地 / 钢铁商店 / 回廊预告 / 日历\n"
     "        · 科研      深层科研 + 时光科研（关卡 · 派系 · 偏差与变量说明）\n"
     "        · 执刑官    执刑官猎杀（Boss · 源力石 · 三个节点）\n"
-    "        · 沉沦之地  本周 21 关塔与每关奖励（普通 / 钢铁）\n"
+    "        · 沉沦之地  本周 21 关塔与当周奖励（普通 / 钢铁）\n"
     "        · 钢铁商店  Teshin 荣誉商店 8 周循环\n"
     "        · 回廊预告  普通 / 钢铁回廊本周与下周\n"
     "        · 日历      1999 日历当季挑战与增益\n"
@@ -240,7 +241,7 @@ def load(force=False):
 
 
 def ensure_async():
-    """启动时后台预抓一次，让第一次查询就能秒回。"""
+    """启动时后台预抓一次，让第一次查询就能秒回；顺带更新当周奖励。"""
     def run():
         if _BUILDING[0]:
             return
@@ -253,6 +254,68 @@ def ensure_async():
             _BUILDING[0] = False
 
     t = threading.Thread(target=run, name="weekly-prefetch")
+    t.daemon = True
+    t.start()
+    rewards_ensure_async()
+    return t
+
+
+def _rewards_stale():
+    """当周奖励 JSON 是否该刷新（不存在或超过新鲜度）。
+
+    参数：无。
+    返回：True 表示需要抓；False 表示还新鲜。
+    副作用：无（只读文件时间）。
+    """
+    path = _rewards_file()
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+        age = time.time() - float(d.get("fetched_at") or 0)
+    except (OSError, ValueError, TypeError):
+        return True
+    # 默认 24 小时抓一次；每周一变奖励，一天内不重复起浏览器
+    ttl = _env_num("WS_REWARDS_TTL_HOURS", 24.0) * 3600.0
+    return age >= ttl
+
+
+def _fetch_rewards():
+    """调用抓脚本更新当周奖励 JSON（起有头 chromium 过 Turnstile）。
+
+    参数：无。
+    返回：True 抓成功；False 失败或环境不支持。
+    副作用：启动 Xvfb/chromium 子进程、覆盖奖励 JSON。
+    """
+    script = HERE / "descents_rewards_fetch.py"
+    if not script.exists():
+        return False
+    try:
+        r = subprocess.run([sys.executable, str(script)],
+                           capture_output=True, timeout=180)
+        if r.returncode == 0:
+            _log("当周奖励已更新：" + (r.stdout or b"").decode("utf-8", "replace").strip()[:120])
+            return True
+        _log("当周奖励抓取失败：" + (r.stderr or b"").decode("utf-8", "replace").strip()[:200])
+    except Exception as e:
+        _log("当周奖励抓取异常：%s" % e)
+    return False
+
+
+def rewards_ensure_async():
+    """后台按需更新当周奖励（仅过期/缺失时抓，且可用环境变量关闭）。
+
+    参数：无。
+    返回：线程对象或 None（无需抓/被关闭）。
+    副作用：可能启动一个后台线程跑 chromium。
+    """
+    if os.environ.get("WS_REWARDS_FETCH", "1") == "0":
+        return None
+    if not _rewards_stale():
+        return None
+
+    def run():
+        _fetch_rewards()
+
+    t = threading.Thread(target=run, name="rewards-prefetch")
     t.daemon = True
     t.start()
     return t
@@ -399,33 +462,125 @@ def _fmt_archon(data):
     return "\n".join(out)
 
 
+def _rewards_cn_map():
+    """沉沦奖励里的英文物品名 -> 中文（词典，非奖励数据）。
+
+    参数：无。
+    返回：{英文: 中文} 字典。
+    副作用：无。只列奖励表会出现的物品，未命中的在 _reward_cn 里保留原文。
+    """
+    return {
+        "Vosfor": "荧尘", "Ignia": "热火核", "Maphica": "怒火核",
+        "Credits": "现金", "Credits Cache": "现金匣",
+        "Endo": "内融核心", "Steel Essence": "钢铁精华",
+        "Forma Blueprint": "Forma蓝图", "Omni Forma Blueprint": "全能Forma蓝图",
+        "Orokin Catalyst Blueprint": "奥罗金催化剂蓝图",
+        "Orokin Reactor Blueprint": "奥罗金反应堆蓝图",
+        "Eidolon Madurai Lens Blueprint": "夜灵晶凝镜(Madurai)",
+        "Eidolon Vazarin Lens Blueprint": "夜灵晶凝镜(Vazarin)",
+        "Eidolon Zenurik Lens Blueprint": "夜灵晶凝镜(Zenurik)",
+        "Eidolon Naramon Lens Blueprint": "夜灵晶凝镜(Naramon)",
+        "Eidolon Unairu Lens Blueprint": "夜灵晶凝镜(Unairu)",
+        "Crimson Archon Shard": "深红执刑官源力石",
+        "Azure Archon Shard": "蔚蓝执刑官源力石",
+        "Amber Archon Shard": "琥珀执刑官源力石",
+        "Primary Arcane Adapter": "主要武器赋能槽连接器",
+        "Secondary Arcane Adapter": "次要武器赋能槽连接器",
+        "Melee Arcane Adapter": "近战武器赋能槽连接器",
+        "Amp Arcane Adapter": "增幅器赋能槽连接器",
+        "3 Day Resource Drop Chance Booster": "3天资源掉落加成",
+        "3 Day Affinity Booster": "3天经验加成",
+        "3 Day Mod Drop Chance Booster": "3天MOD掉落加成",
+        "Melee Riven Mod": "近战裂罅MOD", "Pistol Riven Mod": "手枪裂罅MOD",
+        "Rifle Riven Mod": "步枪裂罅MOD", "Shotgun Riven Mod": "霰弹枪裂罅MOD",
+        "Zaw Riven Mod": "Zaw裂罅MOD", "Kitgun Riven Mod": "组合枪裂罅MOD",
+        # 夜灵赋能
+        "Arcane Acceleration": "赋能·加速", "Arcane Aegis": "赋能·庇护",
+        "Arcane Agility": "赋能·灵敏", "Arcane Arachne": "赋能·蜘蛛",
+        "Arcane Avenger": "赋能·复仇者", "Arcane Awakening": "赋能·觉醒",
+        "Arcane Circumvent": "赋能·规避", "Arcane Consequence": "赋能·结果",
+        "Arcane Deflection": "赋能·偏折", "Arcane Eruption": "赋能·爆发",
+        "Arcane Fury": "赋能·狂怒", "Arcane Healing": "赋能·复原",
+        "Arcane Ice": "赋能·冰冷", "Arcane Momentum": "赋能·动量",
+        "Arcane Nullifier": "赋能·消磁", "Arcane Phantasm": "赋能·幻象",
+        "Arcane Precision": "赋能·精确", "Arcane Pulse": "赋能·生机",
+        "Arcane Rage": "赋能·愤怒", "Arcane Resistance": "赋能·抗毒",
+        "Arcane Strike": "赋能·速攻", "Arcane Tempo": "赋能·节奏",
+        "Arcane Trickery": "赋能·诡计", "Arcane Ultimatum": "赋能·通牒",
+        "Arcane Velocity": "赋能·迅速", "Arcane Victory": "赋能·胜利",
+        "Arcane Warmth": "赋能·温暖",
+        # 沉沦专属赋能
+        "Primary Bulwark": "主要·堡垒", "Primary Debilitate": "主要·衰弱",
+        "Primary Overcharge": "主要·过载", "Arcane Concentration": "赋能·专注",
+        "Arcane Expertise": "赋能·精湛", "Arcane Persistence": "赋能·坚韧",
+        "Secondary Irradiate": "次要·照射", "Melee Careen": "近战·疾驰",
+    }
+
+
+def _reward_cn(text):
+    """把奖励单元格英文文本转成中文（数量与「x」保留，物品名查映射）。
+
+    参数 text: 如 '50x Vosfor' 或 '3 Day Resource Drop Chance Booster'。
+    返回：中文奖励文本；未命中映射的物品保留英文原文，不硬造。
+    副作用：无。
+    """
+    if not text:
+        return text
+    m = _rewards_cn_map()
+    out = text
+    # 长名字优先替换，避免 'Arcane Fury' 被 'Arcane' 类短词先吃掉
+    for en in sorted(m, key=len, reverse=True):
+        if en in out:
+            out = out.replace(en, m[en])
+    return out
+
+
+def _load_rewards():
+    """读当周奖励 JSON（bot 自己用 chromium 抓 wiki 生成）。
+
+    参数：无。
+    返回：{层号: {normal, steel}} 字典；文件不存在/损坏返回空字典。
+    副作用：无（只读）。
+    """
+    path = _rewards_file()
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    raw = d.get("rewards") or {}
+    result = {}
+    for k, v in raw.items():
+        try:
+            result[int(k)] = {"normal": v.get("normal") or "",
+                              "steel": v.get("steel") or ""}
+        except (TypeError, ValueError):
+            continue
+    return result
+
+
+def _rewards_file():
+    """当周奖励 JSON 路径（环境变量可覆盖，便于测试）。
+
+    参数：无。
+    返回：Path 对象。
+    副作用：无。
+    """
+    p = os.environ.get("WS_DESCENTS_REWARDS_FILE")
+    return Path(p) if p else (DATA_DIR / "descents_rewards.json")
+
+
 def _fmt_descent(data):
-    """渲染沉沦之地 21 关塔：每关列出模式，有奖励的关再列普通 / 钢铁两栏奖励。
+    """渲染沉沦之地 21 关塔：每关列出模式，有奖励的关标当周普/钢奖励。
 
     参数 data: weekly initialData 的 data 字典，取 descents 数组。
     返回：卡片文本；无数据返回占位串。
-    副作用：无。奖励按层号固定、每周一重置随机项，源站接口不给奖励字段，
-    故奖励表写死在函数内（数据出自官方更新 41 公告与灰机 wiki The Descendia）。
+    副作用：无。奖励来自 _load_rewards 读的当周 JSON（源站每周更新、非写死），
+    JSON 缺失时只列关卡不显示奖励，不硬造。
     """
     items = data.get("descents") or []
     if not items:
         return "🕳️ 沉沦之地：（本周没有数据）"
-    # 层号 -> (普通奖励, 钢铁奖励)：21 层塔里只有这 10 层给奖励，其余层无。
-    reward_table = {
-        2: ("现金匣/内融核心/荧尘/热火核/怒火核 五选一", "热火核75 / 怒火核15"),
-        4: ("现金匣/内融核心/荧尘/热火核/怒火核 五选一",
-            "Forma蓝图/紫卡/赋能槽连接器/3天加成 随机"),
-        6: ("夜灵赋能×1 随机", "沉沦专属赋能×1 随机"),
-        9: ("现金匣/内融核心/荧尘/热火核/怒火核 五选一", "热火核75 / 怒火核15"),
-        11: ("现金匣/内融核心/荧尘/热火核/怒火核 五选一",
-             "Forma蓝图/紫卡/赋能槽连接器/3天加成 随机"),
-        13: ("夜灵赋能×1 随机", "沉沦专属赋能×1 随机"),
-        16: ("现金匣/内融核心/荧尘/热火核/怒火核 五选一", "热火核75 / 怒火核15"),
-        18: ("现金匣/内融核心/荧尘/热火核/怒火核 五选一", "钢铁精华×25"),
-        20: ("夜灵赋能×3 随机", "沉沦专属赋能×3 随机"),
-        21: ("Forma蓝图/武器赋能槽连接器 五选一",
-             "催化剂/反应堆/全能Forma/夜灵晶体/执刑官源力石 随机"),
-    }
+    rewards = _load_rewards()
     out = []
     for d in items:
         ch = d.get("challenges") or []
@@ -434,12 +589,15 @@ def _fmt_descent(data):
         for c in ch:
             idx = c.get("index") or 0
             out += _wrap("  %02d %s" % (idx, _descent_step(c)), 44, "      ")
-            reward = reward_table.get(idx)
-            if reward:
-                out += _wrap("     普 " + reward[0], 44, "        ")
-                out += _wrap("     钢 " + reward[1], 44, "        ")
+            rw = rewards.get(idx)
+            if rw:
+                if rw.get("normal"):
+                    out += _wrap("     普 " + _reward_cn(rw["normal"]), 44, "        ")
+                if rw.get("steel"):
+                    out += _wrap("     钢 " + _reward_cn(rw["steel"]), 44, "        ")
         out.append("")
-    out.append("  奖励每周一重置、随机项每周不同；普=普通难度，钢=钢铁之路。")
+    if rewards:
+        out.append("  奖励为当周实际掉落，每周一重置；普=普通，钢=钢铁之路。")
     return "\n".join(out).rstrip()
 
 

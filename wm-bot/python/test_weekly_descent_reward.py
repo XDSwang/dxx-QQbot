@@ -1,60 +1,101 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""沉沦之地 21 关塔奖励渲染回归：有奖励的层带普/钢两栏，无奖励层不带。"""
+"""沉沦之地奖励动态读取回归：从当周 JSON 读奖励、英文转中文、缺失降级。"""
+import json
+import os
+import tempfile
 import unittest
+from pathlib import Path
 
 import weekly
 
 
 class TestDescentReward(unittest.TestCase):
     def setUp(self):
-        # 造一座 21 关塔：每关只给层号，模式固定，便于数奖励行。
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.rewards_file = Path(self.tmpdir.name) / "rewards.json"
+        self.old_env = os.environ.get("WS_DESCENTS_REWARDS_FILE")
+        os.environ["WS_DESCENTS_REWARDS_FILE"] = str(self.rewards_file)
+        # 造一座 21 关塔：每关只给层号，便于数奖励行。
         self.tower = {"descents": [{
             "name": "炼狱 1", "active": True, "expiry": 0,
             "challenges": [{"index": i, "mode": "歼灭", "challenge": ""}
                            for i in range(1, 22)],
         }]}
-        self.text = weekly._fmt_descent(self.tower)
-        self.lines = self.text.splitlines()
+        # 当周奖励样本：只有 4 层有奖励，含资源/赋能/钢铁精华。
+        self.sample = {
+            "week_of": "12/14/2026",
+            "rewards": {
+                "2": {"normal": "50x Vosfor", "steel": "15x Maphica"},
+                "6": {"normal": "Arcane Fury", "steel": "Arcane Concentration"},
+                "18": {"normal": "3x 10,000 Credits", "steel": "25x Steel Essence"},
+                "21": {"normal": "Secondary Arcane Adapter", "steel": "Omni Forma Blueprint"},
+            },
+        }
 
-    def test_reward_floors_have_normal_and_steel(self):
-        # 2/4/6/9/11/13/16/18/20/21 共 10 层，每层普、钢各一行。
-        for floor in (2, 4, 6, 9, 11, 13, 16, 18, 20, 21):
-            with self.subTest(floor=floor):
-                self.assertIn("普 ", self.text)
-                idx = next(i for i, s in enumerate(self.lines)
-                           if s.strip().startswith("%02d " % floor))
-                self.assertTrue(self.lines[idx + 1].strip().startswith("普 "),
-                                "第 %d 层缺普通奖励" % floor)
-                # 普通奖励可能折行，钢铁行紧跟其后（中间最多 1 行折行）。
-                steel_lines = [s.strip() for s in self.lines[idx + 2:idx + 5]]
-                self.assertTrue(any(s.startswith("钢 ") for s in steel_lines),
-                                "第 %d 层缺钢铁奖励" % floor)
+    def tearDown(self):
+        if self.old_env is None:
+            os.environ.pop("WS_DESCENTS_REWARDS_FILE", None)
+        else:
+            os.environ["WS_DESCENTS_REWARDS_FILE"] = self.old_env
+        self.tmpdir.cleanup()
 
-    def test_no_reward_floors_are_clean(self):
-        # 1/3/5/7/8/10/12/14/15/17/19 无奖励，关卡行的下一行不能是奖励行。
-        for floor in (1, 3, 5, 7, 8, 10, 12, 14, 15, 17, 19):
-            with self.subTest(floor=floor):
-                idx = next(i for i, s in enumerate(self.lines)
-                           if s.strip().startswith("%02d " % floor))
-                next_line = self.lines[idx + 1].strip()
-                self.assertFalse(next_line.startswith("普 "),
-                                 "第 %d 层不该有奖励" % floor)
-                self.assertFalse(next_line.startswith("钢 "),
-                                 "第 %d 层不该有奖励" % floor)
+    def _write(self, data):
+        self.rewards_file.write_text(
+            json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
-    def test_reward_count_is_ten(self):
-        # 整座塔恰好 10 个奖励层，普、钢各 10 行（折行可能另计，故用 startswith 精确数）。
-        normal = sum(1 for s in self.lines if s.strip().startswith("普 "))
-        steel = sum(1 for s in self.lines if s.strip().startswith("钢 "))
-        self.assertEqual(normal, 10)
-        self.assertEqual(steel, 10)
+    def test_reward_from_json(self):
+        self._write(self.sample)
+        text = weekly._fmt_descent(self.tower)
+        lines = text.splitlines()
+        for floor in (2, 6, 18, 21):
+            idx = next(i for i, s in enumerate(lines)
+                       if s.strip().startswith("%02d " % floor))
+            self.assertTrue(lines[idx + 1].strip().startswith("普 "),
+                            "第 %d 层缺普通奖励" % floor)
+        # 无奖励的层紧跟关卡行后不是奖励行
+        for floor in (1, 3, 5, 19):
+            idx = next(i for i, s in enumerate(lines)
+                       if s.strip().startswith("%02d " % floor))
+            self.assertFalse(lines[idx + 1].strip().startswith("普 "))
 
-    def test_steel_essence_and_arcana(self):
-        # 钢铁 18 层=钢铁精华×25，普通 20 层=夜灵赋能×3，21 层普通=Forma/连接器。
-        self.assertIn("钢铁精华×25", self.text)
-        self.assertIn("夜灵赋能×3", self.text)
-        self.assertIn("Forma蓝图/武器赋能槽连接器", self.text)
+    def test_reward_count_four(self):
+        self._write(self.sample)
+        lines = weekly._fmt_descent(self.tower).splitlines()
+        self.assertEqual(sum(1 for s in lines if s.strip().startswith("普 ")), 4)
+        self.assertEqual(sum(1 for s in lines if s.strip().startswith("钢 ")), 4)
+
+    def test_english_to_chinese(self):
+        self._write(self.sample)
+        text = weekly._fmt_descent(self.tower)
+        self.assertIn("荧尘", text)        # Vosfor
+        self.assertIn("怒火核", text)      # Maphica
+        self.assertIn("赋能·狂怒", text)    # Arcane Fury
+        self.assertIn("钢铁精华", text)    # Steel Essence
+        self.assertIn("现金", text)        # Credits
+        self.assertIn("次要武器赋能槽连接器", text)  # Secondary Arcane Adapter
+
+    def test_missing_json_degrades_clean(self):
+        # 无 JSON 文件：只列关卡、不显示奖励、不报错。
+        if self.rewards_file.exists():
+            self.rewards_file.unlink()
+        text = weekly._fmt_descent(self.tower)
+        self.assertIn("沉沦之地", text)
+        self.assertIn("01 歼灭", text)
+        self.assertNotIn("普 ", text)
+        self.assertNotIn("钢 ", text)
+
+    def test_broken_json_degrades_clean(self):
+        self.rewards_file.write_text("not json", encoding="utf-8")
+        text = weekly._fmt_descent(self.tower)
+        self.assertIn("沉沦之地", text)
+        self.assertNotIn("普 ", text)
+
+    def test_unknown_item_keeps_english(self):
+        # 未命中映射的物品保留英文原文，不硬造中文。
+        self._write({"rewards": {"2": {"normal": "99x MysteryItem", "steel": ""}}})
+        text = weekly._fmt_descent(self.tower)
+        self.assertIn("MysteryItem", text)
 
     def test_empty_data(self):
         self.assertIn("没有数据", weekly._fmt_descent({"descents": []}))
