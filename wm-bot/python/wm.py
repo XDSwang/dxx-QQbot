@@ -828,18 +828,47 @@ def resolve_query_name(name):
     return name, translate_en_to_zh(name), None
 
 
+# 紫卡查询高频写法：玩家把 Prime 简写成 p / pr 贴在武器名后（葬名p / 托里德 pr / torid p），
+# 另收常见同音错字（葬名→葬铭）。只在紫卡名称解析入口归一，不动公共 resolve_query_name。
+_RIVEN_NAME_TYPO_ALIASES = {"葬名": "葬铭"}
+_RIVEN_PRIME_ABBR_CHINESE_RE = re.compile(
+    r"^(?P<base>.*[\u4e00-\u9fff])\s*(?P<abbr>pr|p)$", re.I)
+_RIVEN_PRIME_ABBR_ASCII_RE = re.compile(
+    r"^(?P<base>.*[a-z])\s+(?P<abbr>pr|p)$", re.I)
+
+
+def normalize_riven_prime_abbrev(name):
+    """紫卡查询专用：修常见同音错字，并把末尾 Prime 简写 p / pr 展开成 Prime。
+
+    参数 name: 用户输入的紫卡查询名（如「葬名p」「葬名 pr」「托里德p」「torid p」）。
+    返回: 归一后的名称字符串；无错字/简写时原样返回。
+    副作用: 无（纯字符串处理，不读写词库、不发网络请求）。
+    说明: 只在紫卡名称解析入口调用，不动公共 resolve_query_name，物品查询零回归；
+          简写须前接中文或由空格分隔的英文词，避免把英文词尾字母误当简写。
+    """
+    text = (name or "").strip()
+    for wrong, right in _RIVEN_NAME_TYPO_ALIASES.items():
+        if wrong in text:
+            text = text.replace(wrong, right)
+    m = _RIVEN_PRIME_ABBR_CHINESE_RE.match(text) or _RIVEN_PRIME_ABBR_ASCII_RE.match(text)
+    if not m:
+        return text
+    return m.group("base").strip() + " Prime"
+
+
 def resolve_riven_weapon_name(name):
     """紫卡查询专用：把「武器名+紫卡名」整体归一为武器名（紫卡名无翻译，须剥掉）。
 
     参数：name = 用户输入的紫卡查询名（中文武器名 / 英文武器名 / 中英混排，
-          后面可能粘着无中文翻译的紫卡随机名，如 Cori-cronican / Riven / Feva-toxido）。
+          后面可能粘着无中文翻译的紫卡随机名，如 Cori-cronican / Riven / Feva-toxido，
+          也可带玩家 Prime 简写 p / pr 或同音错字，如「葬名p」）。
     返回：(英文武器名, 中文展示名, 错误信息)——中文走翻译表；纯英文用完整词匹配
           提取词库命中的武器名（紫卡名无翻译被跳过），提取不到则原样返回。
     副作用：无，只查本地词库，不发网络请求。
     说明：只对紫卡路径使用——物品查询不能用它，否则 Torid Prime 这类物品名
           会被基础名截胡（紫卡按武器族归档，Prime 归到基础武器本就无害）。
     """
-    name = (name or "").strip()
+    name = normalize_riven_prime_abbrev(name)
     if is_cjk(name):
         return resolve_query_name(name)
     # 纯英文 / 中英混排：完整词匹配取最长的武器名。紫卡随机名不在词库、被跳过；
@@ -2200,6 +2229,60 @@ STATUS_RGB = {
 # ----------------------------- 回复格式化 -----------------------------
 
 
+def suggest_close_names(seed, limit=3):
+    """作用：从本地 i18n 词库找与输入最接近的中文物品/武器名（错字/同音纠错提示）。
+
+    参数 seed: 用户输入的关键词（如「葬名」「托里德普」）；limit: 最多返回几条。
+    返回: 中文名列表（按接近程度排序）；无相近或输入过短返回 []。
+    副作用: 无（只读本地词库，不发网络请求）。
+    说明: 只在命中自有指令且查询失败时调用；用编辑距离 + 共同首字/连续两字约束
+          控制误报，避免给不相干输入瞎猜；部件/蓝图条目已排除，只提示本体。
+    """
+    seed = (seed or "").strip().lower()
+    if len(seed) < 2:
+        return []
+    entries = load_i18n().get("entries", {})
+    part_words = ("枪管", "枪机", "蓝图", "一套", "头部", "机身",
+                  "系统", "护甲", "场景", "头盔", "枪托", "握把")
+    scored = []
+    for v in entries.values():
+        zh = (v.get("zh") or "").strip()
+        en = (v.get("en") or "").strip()
+        if not zh or not en or len(zh) < 2 or len(zh) > 16 or zh.lower() == seed:
+            continue
+        if any(p in zh for p in part_words):
+            continue
+        zl = zh.lower()
+        if abs(len(zl) - len(seed)) > 2:
+            continue
+        prev = list(range(len(seed) + 1))
+        for i, ch in enumerate(zl, 1):
+            cur = [i]
+            for j, c in enumerate(seed, 1):
+                cur.append(min(prev[j] + 1, cur[j - 1] + 1,
+                               prev[j - 1] + (0 if ch == c else 1)))
+            prev = cur
+        dist = prev[-1]
+        if dist > (1 if len(seed) <= 3 else 2):
+            continue
+        same_head = zl[0] == seed[0]
+        # 共同双字须含中文：避免靠 " Prime" 这类公共英文后缀把不相干武器拉进来
+        same_bigram = any(zl[i:i + 2] == seed[j:j + 2] and is_cjk(zl[i:i + 2])
+                          for i in range(len(zl) - 1) for j in range(len(seed) - 1))
+        if not (same_head or same_bigram):
+            continue
+        scored.append((dist, abs(len(zl) - len(seed)), zh))
+    scored.sort()
+    out, seen = [], set()
+    for _, _, zh in scored:
+        if zh not in seen:
+            seen.add(zh)
+            out.append(zh)
+        if len(out) >= limit:
+            break
+    return out
+
+
 def related_query_hints(seed):
     """作用：按名称从词库反查同主体的其他可查条目，生成"相关查法"提示行。
 
@@ -2446,9 +2529,20 @@ def format_reply(result):
             tip = ("已在后台按 1/3/7 分钟自动重试，稍后重发同一条指令即可拿到最新结果。"
                    if result.get('retrying') else "请稍后重试，或发送 /报错 强制再查一次。")
             text = f"⚠️ 暂时查不到最新数据（{result.get('errorMsg', '未知错误')}）。{tip}"
-        # 查不到也给相关查法：用用户原始输入定位最接近的可查条目（如拼错/口语词）。
+        # 查不到也给提示：命中自有指令后关键词写错时优先给最接近的关键词（可复制指令），
+        # 再附同主体其他相关查法；不相干输入两者都为空，不瞎猜。
         hint_seed = result.get("raw") or result.get("en") or ""
+        if result.get("cmd_type") == "riven":
+            hint_seed = normalize_riven_prime_abbrev(hint_seed)
+        close = suggest_close_names(hint_seed)
         hints = related_query_hints(hint_seed)
+        if close:
+            prefix = "zk " if result.get("cmd_type") == "riven" else "WM "
+            if result.get("variant") == "reroll0":
+                prefix += "0洗 "
+            typo_lines = ["── 是不是想查（关键词可能有误）──"]
+            typo_lines += ["  · " + prefix + zh for zh in close]
+            hints = typo_lines + hints
         return text + ("\n\n" + "\n".join(hints) if hints else "")
     entry = result.get("entry")
     if not entry:

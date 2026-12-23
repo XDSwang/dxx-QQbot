@@ -173,6 +173,40 @@ class TestRivenWeaponName(unittest.TestCase):
         self.assertEqual(wm.resolve_query_name("Torid Prime")[0], "Torid Prime")
         self.assertEqual(wm.resolve_query_name("Boltor Prime Set")[0], "Boltor Prime Set")
 
+    def test_prime_abbrev_and_typo_in_zk_variant(self):
+        # 群友高频写法：0洗 与武器名连写或空格均可；p / pr 归一为 Prime，
+        # 「葬名」为「葬铭」同音错字，均应落到 Epitaph Prime（紫卡族 epitaph）。
+        inputs = ("zk 0洗葬名p", "zk 0洗葬名pr", "zk 0洗 葬名 p",
+                  "zk 0洗 葬名pr", "zk 0洗葬铭p", "zk 0洗葬铭 PR")
+        for s in inputs:
+            cmd = wm.parse_command(s)
+            self.assertEqual(cmd["type"], "riven", s)
+            self.assertEqual(cmd["variant"], "reroll0", s)
+            en, zh, err = wm.resolve_riven_weapon_name(cmd["name"])
+            self.assertIsNone(err, s)
+            self.assertEqual(en, "Epitaph Prime", s)
+            self.assertEqual(zh, "葬铭 Prime", s)
+            self.assertEqual(wm.riven_slug(en), "epitaph", s)
+
+    def test_prime_abbrev_english_and_no_false_positive(self):
+        # 英文武器名 + 空格 + p / pr 也展开；单独 p / 英文词尾字母不误当简写。
+        # resolve 阶段按词库命中：Torid 无 Prime 条目，紫卡按武器族归档仍落 Torid。
+        self.assertEqual(wm.normalize_riven_prime_abbrev("torid p"), "torid Prime")
+        self.assertEqual(wm.normalize_riven_prime_abbrev("torid pr"), "torid Prime")
+        self.assertEqual(wm.resolve_riven_weapon_name("torid p")[0], "Torid")
+        self.assertEqual(wm.resolve_riven_weapon_name("torid pr")[0], "Torid")
+        # 纯英文未命中词库时原样返回（既有行为），且不被当成 Prime 简写展开
+        self.assertEqual(wm.normalize_riven_prime_abbrev("p"), "p")
+        self.assertEqual(wm.resolve_riven_weapon_name("p")[0], "p")
+        self.assertEqual(wm.normalize_riven_prime_abbrev("Epitaph"), "Epitaph")
+        self.assertEqual(wm.normalize_riven_prime_abbrev("葬铭 Prime"), "葬铭 Prime")
+
+    def test_item_path_unchanged_by_prime_abbrev(self):
+        # 简写归一只接紫卡路径，物品查询不受影响
+        self.assertEqual(wm.resolve_query_name("Torid Prime")[0], "Torid Prime")
+        self.assertEqual(wm.resolve_query_name("葬铭 Prime")[0], "Epitaph Prime")
+        self.assertIsNone(wm.resolve_query_name("葬名p")[0])
+
 
 class TestWmItemsLexicon(unittest.TestCase):
     def _item(self, slug, en, zh):
@@ -541,6 +575,26 @@ class TestRelatedQueryHints(unittest.TestCase):
                           "stats": {"ingame": 1, "online": 0}, "stats_ref": {}}}
         r = {"served": "cache", "entry": entry, "en": "Dethcube Prime Cerebrum"}
         self.assertNotIn("相关查法", wm.format_reply(r))
+
+    def test_suggest_close_names_typo(self):
+        # 同音/错字给最接近的本体名，不相干输入不瞎猜
+        self.assertIn("葬铭", wm.suggest_close_names("葬名"))
+        self.assertEqual(wm.suggest_close_names("zzzznotaword"), [])
+        self.assertEqual(wm.suggest_close_names("p"), [])
+
+    def test_error_reply_typo_hint_copyable_command(self):
+        # 命中自有指令(zk 0洗)后仅关键词错：给可直接复制的纠错指令，保留原报错
+        r = {"served": "error", "entry": None, "error": True, "permanent": True,
+             "errorMsg": "未收录「葬明p」", "raw": "葬明p",
+             "cmd_type": "riven", "variant": "reroll0"}
+        text = wm.format_reply(r)
+        self.assertIn("未收录", text)
+        self.assertIn("是不是想查", text)
+        self.assertIn("zk 0洗 葬铭 Prime", text)
+        r_item = {"served": "error", "entry": None, "error": True, "permanent": True,
+                  "errorMsg": "未收录「葬名」", "raw": "葬名",
+                  "cmd_type": "item"}
+        self.assertIn("WM 葬铭", wm.format_reply(r_item))
 
     def test_item_reply_has_hint(self):
         # 物品查询成功：正文带提示（卡片路径 reply_body 同样带）
