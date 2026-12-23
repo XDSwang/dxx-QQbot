@@ -65,6 +65,10 @@ HEADS = (
 # 日历最多显示多少天的条目（15 天全展开会把卡片撑到三四页）
 CAL_DAYS = 10
 
+# 当周奖励抓取失败后的补抓间隔（秒）：30 分钟、1 小时。
+# 规范 1.1 静默重试最多 3 轮 = 首抓 1 次 + 补抓 2 次；成功后线程立即退出，不留常驻。
+REWARDS_RETRY_WAIT_SECONDS = (1800, 3600)
+
 # 帮助菜单里的一段（由 qq_common 的「全部指令」拼进去，避免两处各写一套）
 HELP_TEXT = (
     "  每周：每周 / 科研 / 执刑官 / 沉沦之地 / 钢铁商店 / 回廊预告 / 日历\n"
@@ -300,12 +304,31 @@ def _fetch_rewards():
     return False
 
 
+def _weekly_rewards_attempt(failures):
+    """后台补抓一轮：本周已更新则结束，否则抓一次并按失败次数决定是否继续。
+
+    参数 failures: 本轮之前已失败的次数（0 表示首次尝试）。
+    返回: (是否还要补抓, 更新后的失败次数)。
+    副作用: 可能起/停浏览器、覆盖奖励 JSON、写流程日志；阻塞最长 180 秒（脚本超时）。
+    """
+    if not _rewards_stale():
+        return False, failures
+    if _fetch_rewards():
+        return False, failures
+    nxt = failures + 1
+    if nxt > len(REWARDS_RETRY_WAIT_SECONDS):
+        _log("当周奖励补抓已尝试 %d 次仍失败，本周暂停（可手动执行 python descents_rewards_fetch.py --force 补抓）"
+             % nxt)
+        return False, nxt
+    return True, nxt
+
+
 def rewards_ensure_async():
-    """后台按需更新当周奖励（仅过期/缺失时抓，且可用环境变量关闭）。
+    """后台按需更新当周奖励（仅过期/缺失时抓，失败按退避补抓，最多 3 轮）。
 
     参数：无。
     返回：线程对象或 None（无需抓/被关闭）。
-    副作用：可能启动一个后台线程跑 chromium。
+    副作用：可能启动一个后台线程跑 chromium；抓成功或补抓耗尽后线程立即退出，不留常驻。
     """
     if os.environ.get("WS_REWARDS_FETCH", "1") == "0":
         return None
@@ -313,7 +336,12 @@ def rewards_ensure_async():
         return None
 
     def run():
-        _fetch_rewards()
+        failures = 0
+        while True:
+            retry, failures = _weekly_rewards_attempt(failures)
+            if not retry:
+                return
+            time.sleep(REWARDS_RETRY_WAIT_SECONDS[failures - 1])
 
     t = threading.Thread(target=run, name="rewards-prefetch")
     t.daemon = True

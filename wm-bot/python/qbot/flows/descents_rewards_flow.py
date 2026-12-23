@@ -24,12 +24,14 @@ def refresh_descents_rewards(out_path, last_fetch_at=0, now=None, url=WIKI_URL):
          不该更新直接返回 False，不起浏览器、不读旧数据；
       2. 起浏览器会话（Xvfb + chromium），抓 wiki HTML；
       3. 调 descents_rewards_actions.parse_rewards 解析表格；
-      4. 调 descents_rewards_actions.write_json 原子落盘；
-      5. finally 里 stop_processes 清理本次起的进程，不留常驻。
+      4. 用 weekly_schedule.is_current_week_week_of 校验源站 Week Of 是否已是本周：
+         源站更新延迟（仍是上周表）时返回提示、不落盘，让上层按窗口继续补抓；
+      5. 调 descents_rewards_actions.write_json 原子落盘；
+      6. finally 里 stop_processes 清理本次起的进程，不留常驻。
     参数 out_path: 奖励 JSON 输出路径；last_fetch_at: 上次成功更新的 Unix 秒；
           now: 当前 Unix 秒（测试可注入）；url: 目标页面（测试可替换）。
     返回: (是否执行了抓取, 数据或错误信息)；未到窗口返回 (False, None)。
-    副作用: 起/停浏览器进程、覆盖奖励 JSON；抓失败不删旧 JSON（保留上次数据）。
+    副作用: 起/停浏览器进程、覆盖奖励 JSON；抓失败或源站未更新都不删旧 JSON（保留上次数据）。
     前置条件: 本机装了 xorg-server-xvfb、chromium、pip 的 websocket-client。
     """
     if not weekly_schedule.is_weekly_due(last_fetch_at, now):
@@ -39,6 +41,8 @@ def refresh_descents_rewards(out_path, last_fetch_at=0, now=None, url=WIKI_URL):
     try:
         page = browser_session.fetch_html(url, min_rows=MIN_ROWS)
         data = rewards_actions.parse_rewards(page)
+        if not weekly_schedule.is_current_week_week_of(data.get("week_of"), now):
+            return True, "源站尚未更新本周数据（Week Of=%s），保留旧数据待补抓" % data.get("week_of")
         rewards_actions.write_json(data, out_path)
         return True, data
     except Exception as exc:

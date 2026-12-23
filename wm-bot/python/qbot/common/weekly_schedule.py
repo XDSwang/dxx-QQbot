@@ -50,3 +50,19 @@ def is_weekly_due(last_fetch_at, now=None):
     # 但跨周后 anchor 会前移，last < 新 anchor 自然再次为 True。
     now_ts = (datetime.datetime.now().timestamp() if now is None else float(now))
     return (now_ts - last) >= FALLBACK_TTL_HOURS * 3600.0
+
+
+def is_current_week_week_of(week_of, now=None):
+    """判断源站标出的 Week Of 日期是否已是当前周（与 last_weekly_anchor 同一锚点）。
+
+    参数 week_of: 源站日期串，形如 '12/21/2026'（MM/DD/YYYY）；空或非法返回 False。
+          now: 当前 Unix 秒；None 取当前时刻（测试可注入）。
+    返回: True 表示源站已更新到本周；False 表示仍是上周数据或日期无法解析。
+    副作用: 无（纯计算，依赖本机时区）。
+    """
+    try:
+        day = datetime.datetime.strptime((week_of or "").strip(), "%m/%d/%Y")
+    except (TypeError, ValueError):
+        return False
+    # 按该日期当天的 08:00 与本周锚点比：周一 00:00 仍归上一周，与 last_weekly_anchor 一致。
+    return day.replace(hour=UPDATE_HOUR).timestamp() >= last_weekly_anchor(now)

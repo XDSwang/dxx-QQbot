@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 """每周一 08:00 共用时间窗口 + 沉沦奖励组合线回归（不起真浏览器）。"""
 import datetime
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -48,6 +49,20 @@ class TestWeeklySchedule(unittest.TestCase):
 
     def test_broken_last_treated_as_never(self):
         self.assertTrue(weekly_schedule.is_weekly_due("bad", ts(2026, 12, 22, 10)))
+
+    def test_week_of_current_week(self):
+        # 周二抓到 Week Of 12/21/2026（本周一）算源站已更新
+        self.assertTrue(weekly_schedule.is_current_week_week_of(
+            "12/21/2026", ts(2026, 12, 22, 10)))
+
+    def test_week_of_last_week(self):
+        # 周二抓到 Week Of 12/14/2026（上周一）说明源站延迟，还没更新
+        self.assertFalse(weekly_schedule.is_current_week_week_of(
+            "12/14/2026", ts(2026, 12, 22, 10)))
+
+    def test_week_of_invalid(self):
+        self.assertFalse(weekly_schedule.is_current_week_week_of("", ts(2026, 12, 22, 10)))
+        self.assertFalse(weekly_schedule.is_current_week_week_of("bad", ts(2026, 12, 22, 10)))
 
 
 class TestDescentsFlow(unittest.TestCase):
@@ -101,6 +116,24 @@ class TestDescentsFlow(unittest.TestCase):
             descents_rewards_flow.browser_session.start_xvfb(":99")
             popen.assert_called_once()
 
+    def test_source_not_updated_keeps_old_json_and_cleans_up(self):
+        # 源站延迟：抓到上周表时不落盘、返回提示、仍清理浏览器进程
+        page = ("<html><table><tr><td>Week Of: 12/14/2026</td></tr>"
+                "<tr><th>关</th><th>x</th><th>y</th><th>z</th><th>普</th><th>钢</th></tr>"
+                "<tr><td>2</td><td>a</td><td>b</td><td>c</td><td>50x Vosfor</td>"
+                "<td>Arcane Fury</td></tr></table></html>")
+        xvfb, chrome = mock.Mock(), mock.Mock()
+        with mock.patch.object(descents_rewards_flow.browser_session, "start_xvfb", return_value=xvfb), \
+             mock.patch.object(descents_rewards_flow.browser_session, "start_chromium", return_value=chrome), \
+             mock.patch.object(descents_rewards_flow.browser_session, "fetch_html", return_value=page), \
+             mock.patch.object(descents_rewards_flow.browser_session, "stop_processes") as stop:
+            did, data = descents_rewards_flow.refresh_descents_rewards(
+                str(self.out), last_fetch_at=0, now=ts(2026, 12, 22, 10))
+        self.assertTrue(did)
+        self.assertIn("源站尚未更新本周数据", data)
+        self.assertFalse(self.out.exists())
+        stop.assert_called_once_with([chrome, xvfb])
+
     def test_cleanup_even_on_fetch_error(self):
         # 抓页面抛异常：返回错误信息，但仍要清理浏览器进程
         xvfb, chrome = mock.Mock(), mock.Mock()
@@ -115,6 +148,14 @@ class TestDescentsFlow(unittest.TestCase):
         self.assertIn("抓取失败", data)
         stop.assert_called_once_with([chrome, xvfb])
         self.assertFalse(self.out.exists())
+
+    def test_fetch_script_returns_nonzero_on_failure(self):
+        # 脚本失败必须非零退出，weekly 才能据此判失败并补抓
+        import descents_rewards_fetch
+        with mock.patch.object(sys, "argv", ["descents_rewards_fetch.py"]), \
+             mock.patch.object(descents_rewards_fetch.descents_rewards_flow,
+                               "refresh_descents_rewards", return_value=(True, "抓取失败：boom")):
+            self.assertEqual(descents_rewards_fetch.main(), 1)
 
 
 if __name__ == "__main__":

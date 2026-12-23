@@ -10,9 +10,11 @@
 
 运行前提（本机需装）：xorg-server-xvfb、chromium、pip 的 websocket-client。
 用法：python descents_rewards_fetch.py [--out 路径] [--force]
+退出码：0 = 本周已更新而跳过或抓取成功；1 = 抓取失败 / 源站尚未更新本周数据（交给上层补抓）。
 """
 import argparse
 import json
+import sys
 from pathlib import Path
 
 from qbot.flows import descents_rewards_flow
@@ -49,13 +51,14 @@ def main():
         args.out, last_fetch_at=last)
     if not did_fetch:
         print("本周已更新过，跳过（--force 可强制抓）")
-        return
+        return 0
     if isinstance(result, str):
         print(result)
-        return
+        return 1
     print("OK week_of=%s 奖励层=%s -> %s"
           % (result["week_of"], sorted(result["rewards"]), args.out))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
