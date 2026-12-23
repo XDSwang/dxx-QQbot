@@ -173,11 +173,11 @@ class TestRivenWeaponName(unittest.TestCase):
         self.assertEqual(wm.resolve_query_name("Torid Prime")[0], "Torid Prime")
         self.assertEqual(wm.resolve_query_name("Boltor Prime Set")[0], "Boltor Prime Set")
 
-    def test_prime_abbrev_and_typo_in_zk_variant(self):
-        # 群友高频写法：0洗 与武器名连写或空格均可；p / pr 归一为 Prime，
-        # 「葬名」为「葬铭」同音错字，均应落到 Epitaph Prime（紫卡族 epitaph）。
-        inputs = ("zk 0洗葬名p", "zk 0洗葬名pr", "zk 0洗 葬名 p",
-                  "zk 0洗 葬名pr", "zk 0洗葬铭p", "zk 0洗葬铭 PR")
+    def test_prime_abbrev_in_zk_variant(self):
+        # 群友高频写法：0洗 与武器名连写或空格均可；p / pr 归一为 Prime。
+        # 正确的名称才落到 Epitaph Prime（紫卡族 epitaph）。
+        inputs = ("zk 0洗葬铭p", "zk 0洗葬铭pr", "zk 0洗 葬铭 p",
+                  "zk 0洗 葬铭pr", "zk 0洗葬铭 PR")
         for s in inputs:
             cmd = wm.parse_command(s)
             self.assertEqual(cmd["type"], "riven", s)
@@ -187,6 +187,17 @@ class TestRivenWeaponName(unittest.TestCase):
             self.assertEqual(en, "Epitaph Prime", s)
             self.assertEqual(zh, "葬铭 Prime", s)
             self.assertEqual(wm.riven_slug(en), "epitaph", s)
+
+    def test_known_typo_never_auto_queries(self):
+        # 同音错字（含已进别名表的「葬名」）绝不直接归一去查询，只提示可能真名
+        for s in ("zk 0洗葬名p", "zk 0洗葬名pr", "zk 0洗 葬名 p", "zk 0洗 葬名pr"):
+            cmd = wm.parse_command(s)
+            en, zh, err = wm.resolve_riven_weapon_name(cmd["name"])
+            self.assertIsNotNone(err, s)
+            self.assertNotEqual(en, "Epitaph Prime", s)
+            r = {"served": "error", "permanent": True, "errorMsg": err,
+                 "raw": cmd["name"], "cmd_type": "riven", "variant": cmd["variant"]}
+            self.assertIn("zk 0洗 葬铭 Prime", wm.format_reply(r), s)
 
     def test_prime_abbrev_english_and_no_false_positive(self):
         # 英文武器名 + 空格 + p / pr 也展开；单独 p / 英文词尾字母不误当简写。

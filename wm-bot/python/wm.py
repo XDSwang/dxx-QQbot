@@ -924,18 +924,17 @@ def auto_learn_riven_typo(seed, close, path=None):
 
 
 def normalize_riven_prime_abbrev(name):
-    """紫卡查询专用：修常见同音错字，并把末尾 Prime 简写 p / pr 展开成 Prime。
+    """紫卡查询专用：把末尾 Prime 简写 p / pr 展开成 Prime（不替换同音错字）。
 
     参数 name: 用户输入的紫卡查询名（如「葬名p」「葬名 pr」「托里德p」「torid p」）。
-    返回: 归一后的名称字符串；无错字/简写时原样返回。
-    副作用: 无（纯字符串处理，只读别名缓存，不发网络请求）。
+    返回: 归一后的名称字符串；无简写时原样返回。
+    副作用: 无（纯字符串处理，不发网络请求）。
     说明: 只在紫卡名称解析入口调用，不动公共 resolve_query_name，物品查询零回归；
           简写须前接中文或由空格分隔的英文词，避免把英文词尾字母误当简写。
+          同音错字只用于纠错提示（见 riven_typo_hints），绝不在这里自动改写后
+          直接执行查询——真查询必须由用户自己发正确名称才算明确意图。
     """
     text = (name or "").strip()
-    for wrong, right in get_riven_typo_aliases().items():
-        if wrong in text:
-            text = text.replace(wrong, right)
     m = _RIVEN_PRIME_ABBR_CHINESE_RE.match(text) or _RIVEN_PRIME_ABBR_ASCII_RE.match(text)
     if not m:
         return text
@@ -2369,6 +2368,28 @@ def suggest_close_names(seed, limit=3):
     return out
 
 
+def riven_typo_hints(seed):
+    """作用：紫卡查询失败时生成「是不是想查」候选（别名表优先 + 词库相近名）。
+
+    参数 seed: 已展开 Prime 简写的用户输入名（如「葬名 Prime」「葬明 Prime」）。
+    返回: 中文候选名列表（别名候选排前、去重，如 ["葬铭 Prime"]）。
+    副作用: 无（只读别名缓存与本地词库，不发网络请求、不改写查询）。
+    说明: 别名表只在这里用于提示，绝不介入 resolve_riven_weapon_name 的查询归一；
+          用户必须自己发正确名称才算明确查询意图。
+    """
+    base = re.sub(r"^0洗\s*", "", (seed or "").strip()).strip()
+    out = []
+    for wrong, right in get_riven_typo_aliases().items():
+        if wrong in base:
+            cand = normalize_riven_prime_abbrev(base.replace(wrong, right))
+            if cand and cand not in out:
+                out.append(cand)
+    for zh in suggest_close_names(base):
+        if zh not in out:
+            out.append(zh)
+    return out
+
+
 def related_query_hints(seed):
     """作用：按名称从词库反查同主体的其他可查条目，生成"相关查法"提示行。
 
@@ -2620,21 +2641,22 @@ def format_reply(result):
         hint_seed = result.get("raw") or result.get("en") or ""
         if result.get("cmd_type") == "riven":
             hint_seed = normalize_riven_prime_abbrev(hint_seed)
-        close = suggest_close_names(hint_seed)
+        is_riven = result.get("cmd_type") == "riven"
+        close = riven_typo_hints(hint_seed) if is_riven else suggest_close_names(hint_seed)
         learned = None
-        if result.get("cmd_type") == "riven" and len(close) == 1:
-            learned = auto_learn_riven_typo(hint_seed, close)
+        if is_riven and len(suggest_close_names(hint_seed)) == 1:
+            learned = auto_learn_riven_typo(hint_seed, suggest_close_names(hint_seed))
             if learned:
                 _log("已自动记住紫卡错字别名：%s -> %s" % learned)
         hints = related_query_hints(hint_seed)
         if close:
-            prefix = "zk " if result.get("cmd_type") == "riven" else "WM "
+            prefix = "zk " if is_riven else "WM "
             if result.get("variant") == "reroll0":
                 prefix += "0洗 "
             typo_lines = ["── 是不是想查（关键词可能有误）──"]
             typo_lines += ["  · " + prefix + zh for zh in close]
             if learned:
-                typo_lines.append("  （已自动记住「%s」→「%s」，下次直接查）" % learned)
+                typo_lines.append("  （已自动记住「%s」→「%s」，仅用于提示，需你发正确词才会查询）" % learned)
             hints = typo_lines + hints
         return text + ("\n\n" + "\n".join(hints) if hints else "")
     entry = result.get("entry")

@@ -47,7 +47,10 @@ class TestRivenAutoAlias(unittest.TestCase):
         got = wm.auto_learn_riven_typo("葬明 Prime", ["葬铭 Prime"])
         self.assertEqual(got, ("葬明", "葬铭"))
         self.assertEqual(wm.get_riven_typo_aliases()["葬明"], "葬铭")
-        self.assertEqual(wm.normalize_riven_prime_abbrev("葬明p"), "葬铭 Prime")
+        # 别名只用于提示，不改写查询归一
+        self.assertEqual(wm.normalize_riven_prime_abbrev("葬明p"), "葬明 Prime")
+        self.assertIsNotNone(wm.resolve_riven_weapon_name("葬明p")[2])
+        self.assertEqual(wm.riven_typo_hints("葬明 Prime"), ["葬铭 Prime"])
 
     def test_auto_learn_requires_unique_candidate(self):
         self.assertIsNone(wm.auto_learn_riven_typo("葬明 Prime", []))
@@ -77,6 +80,7 @@ class TestRivenAutoAlias(unittest.TestCase):
         text = wm.format_reply(r)
         self.assertIn("是不是想查", text)
         self.assertIn("已自动记住「葬明」→「葬铭」", text)
+        self.assertIn("仅用于提示", text)
         self.assertEqual(wm.get_riven_typo_aliases()["葬明"], "葬铭")
         # 非紫卡指令（wm）不自动加别名
         r2 = {"served": "error", "permanent": True, "errorMsg": "未收录",
@@ -84,14 +88,36 @@ class TestRivenAutoAlias(unittest.TestCase):
         wm.format_reply(r2)
         self.assertEqual(wm.get_riven_typo_aliases(), {"葬名": "葬铭", "葬明": "葬铭"})
 
-    def test_learned_alias_survives_reload(self):
+    def test_learned_alias_survives_reload_as_hint_only(self):
         wm.auto_learn_riven_typo("葬明 Prime", ["葬铭 Prime"])
         wm._RIVEN_TYPO_ALIASES_CACHE = (None, None)
-        self.assertEqual(wm.normalize_riven_prime_abbrev("0洗葬明p"), "0洗葬铭 Prime")
-        # 已归一后不再重复触发自动学习
+        self.assertEqual(wm.riven_typo_hints("葬明 Prime"), ["葬铭 Prime"])
+        # 重载后仍不改写查询：错词进入失败提示分支，不直接查成 Epitaph Prime
+        self.assertIsNotNone(wm.resolve_riven_weapon_name("0洗葬明p")[2])
+        r = {"served": "error", "permanent": True, "errorMsg": "未收录",
+             "raw": "葬明p", "cmd_type": "riven", "variant": "reroll0"}
+        self.assertIn("zk 0洗 葬铭 Prime", wm.format_reply(r))
+        # 已记住后不再重复触发自动学习
         self.assertIsNone(wm.auto_learn_riven_typo(
-            wm.normalize_riven_prime_abbrev("葬明 Prime"),
-            wm.suggest_close_names(wm.normalize_riven_prime_abbrev("葬明 Prime"))))
+            "葬明 Prime", wm.suggest_close_names("葬明 Prime")))
+
+    def test_typo_query_never_calls_fetch_riven(self):
+        # 核心红线：错误同音字只提示，绝不代用户发真实查询请求
+        from unittest import mock
+        wm.auto_learn_riven_typo("葬明 Prime", ["葬铭 Prime"])
+        with mock.patch.object(wm, "fetch_riven") as mocked:
+            r = wm.query_variant("riven", "0洗葬明p", "reroll0")
+            self.assertEqual(r["served"], "error")
+            mocked.assert_not_called()
+            r2 = wm.query_variant("riven", "0洗葬名p", "reroll0")
+            self.assertEqual(r2["served"], "error")
+            mocked.assert_not_called()
+        # 用户发正确名称才真正查询
+        with mock.patch.object(wm, "fetch_riven", return_value={"orders": []}) as mocked:
+            r3 = wm.query_variant("riven", "0洗葬铭p", "reroll0")
+            self.assertEqual(r3["served"], "fresh")
+            mocked.assert_called_once()
+            self.assertEqual(mocked.call_args[0][0], "Epitaph Prime")
 
 
 if __name__ == "__main__":
