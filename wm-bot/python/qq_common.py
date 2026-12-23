@@ -933,6 +933,11 @@ def make_handler(allowed_groups=None, allow_all=False, groups_file=None,
             result["cmd_type"] = cmd["type"]
             if cmd.get("variant"):
                 result["variant"] = cmd["variant"]
+            # 成功查询按词库规范中文名累计使用量，供关键词错字提示按热度排序。
+            if result.get("entry"):
+                canonical = (wm.translate_en_to_zh(result.get("en"))
+                             or result.get("zh") or result.get("en"))
+                wm.record_keyword_usage(canonical)
         return _wm_reply(result, ctx, force_img, force_txt)
 
     return handler

@@ -835,6 +835,10 @@ DEFAULT_RIVEN_TYPO_ALIASES = {"葬名": "葬铭"}
 RIVEN_TYPO_ALIASES_FILE = Path(
     os.environ.get("WM_RIVEN_TYPO_ALIASES_FILE") or (DATA_DIR / "riven_typo_aliases.json"))
 RIVEN_TYPO_ALIASES_MAX = 200       # 自动学习上限，防误写无限膨胀
+KEYWORD_USAGE_FILE = Path(
+    os.environ.get("WM_KEYWORD_USAGE_FILE") or (DATA_DIR / "keyword_usage.json"))
+KEYWORD_USAGE_MAX = 5000           # 使用量条目上限，防无限膨胀
+TYP_HINT_LIMIT = 20                # 关键词错误提示最多列 20 条
 _RIVEN_TYPO_ALIASES_CACHE = (None, None)   # (路径, 字典)，路径变化时自动重载
 _RIVEN_PRIME_ABBR_CHINESE_RE = re.compile(
     r"^(?P<base>.*[\u4e00-\u9fff])\s*(?P<abbr>pr|p)$", re.I)
@@ -888,6 +892,48 @@ def save_riven_typo_alias(wrong, right, path=None):
     if p == RIVEN_TYPO_ALIASES_FILE:
         _RIVEN_TYPO_ALIASES_CACHE = (p, aliases)
     return True
+
+
+def get_keyword_usage(path=None):
+    """作用：读取关键词历史查询使用量（规范中文名 → 次数）。
+
+    参数 path: 使用量文件路径；None 表示用 KEYWORD_USAGE_FILE。
+    返回: dict[str, int]；文件缺失 / 损坏时返回空字典。
+    副作用: 只读磁盘，不发网络请求。
+    """
+    p = Path(path) if path else KEYWORD_USAGE_FILE
+    raw = load_json(p, {})
+    if not isinstance(raw, dict):
+        return {}
+    return {k: int(v) for k, v in raw.items()
+            if isinstance(k, str) and isinstance(v, (int, float)) and v > 0}
+
+
+def record_keyword_usage(name, path=None):
+    """作用：把一次成功查询的规范中文名使用量 +1。
+
+    参数 name: 词库规范中文名（如「葬铭 Prime」「托里德」）；
+          path: 使用量文件路径，None 表示默认路径（测试可传临时路径）。
+    返回: int，本次累加后的次数；名称为空或写失败返回原次数（0）。
+    副作用: 原子覆盖使用量 JSON；超 KEYWORD_USAGE_MAX 时淘汰次数最少的条目；
+            写失败只记日志、不影响主流程。
+    """
+    key = (name or "").strip()
+    if not key:
+        return 0
+    p = Path(path) if path else KEYWORD_USAGE_FILE
+    usage = get_keyword_usage(p)
+    count = usage.get(key, 0) + 1
+    usage[key] = count
+    if len(usage) > KEYWORD_USAGE_MAX:
+        for old in sorted(usage, key=lambda k: (usage[k], k))[:len(usage) - KEYWORD_USAGE_MAX]:
+            usage.pop(old, None)
+    try:
+        save_json(p, usage)
+    except Exception as exc:
+        _log("关键词使用量落盘失败：%s: %s" % (type(exc).__name__, exc))
+        return count - 1
+    return count
 
 
 def auto_learn_riven_typo(seed, close, path=None):
@@ -1891,6 +1937,9 @@ def query_riven_filtered(name, stat_groups, stat_label=""):
     返回：与 query 同结构的 result（served=fresh / error）。
     副作用：发一次 wm 网络请求；不读写 cache.json——带词条的组合太散，缓存只会串味。
     """
+    typo = typo_query_error(name, "riven")
+    if typo:
+        return typo
     en_name, zh_disp, err = resolve_riven_weapon_name(name)
     if err:
         return {"served": "error", "entry": None, "error": True,
@@ -1916,6 +1965,9 @@ def query_variant(type_, name, variant):
     返回：与 query 同结构的 result（served=fresh / error）；错误时 permanent=True。
     副作用：发一次 wm 网络请求（经同域名节流）；不读写 cache.json——变体组合太散，缓存只会串味。
     """
+    typo = typo_query_error(name, type_)
+    if typo:
+        return typo
     # 紫卡名无翻译、常粘在武器名后（Torid Riven），走专用解析剥掉；物品名保持原解析。
     resolver = resolve_riven_weapon_name if type_ == "riven" else resolve_query_name
     en_name, zh_disp, err = resolver(name)
@@ -2116,6 +2168,9 @@ def query(text_or_cmd, force=False):
         if variant:
             return query_variant(type_, name, variant)
 
+    typo = typo_query_error(name, type_)
+    if typo:
+        return typo
     # 中文输入 -> 翻成英文再去 WM 查（我们始终以英文查 WM）
     en_name, zh_disp, err = resolve_query_name(name)
     if err:
@@ -2160,6 +2215,9 @@ def get_cached_or_refresh(type_, name, force=False, variant=None):
     - 刷新失败：立即返回明确报错（不发旧数据），1/3/7 分钟重试交给后台线程，
       避免真实源失败时主线程卡 11 分钟、错过 QQ 被动回复的 5 分钟窗口。
     """
+    typo = typo_query_error(name, type_)
+    if typo:
+        return typo
     # 变体筛选组合太散，不进缓存，直接现查（与词条筛选同一理由）。
     if variant:
         return query_variant(type_, name, variant)
@@ -2368,26 +2426,133 @@ def suggest_close_names(seed, limit=3):
     return out
 
 
-def riven_typo_hints(seed):
-    """作用：紫卡查询失败时生成「是不是想查」候选（别名表优先 + 词库相近名）。
+def is_known_zh_name(name):
+    """作用：判断输入是否为 i18n 词库中精确存在的中文名。
 
-    参数 seed: 已展开 Prime 简写的用户输入名（如「葬名 Prime」「葬明 Prime」）。
-    返回: 中文候选名列表（别名候选排前、去重，如 ["葬铭 Prime"]）。
-    副作用: 无（只读别名缓存与本地词库，不发网络请求、不改写查询）。
-    说明: 别名表只在这里用于提示，绝不介入 resolve_riven_weapon_name 的查询归一；
-          用户必须自己发正确名称才算明确查询意图。
+    参数 name: 待判定名称（大小写不敏感）。
+    返回: bool，精确命中返回 True。
+    副作用: 无（只读本地词库，不发网络请求）。
     """
-    base = re.sub(r"^0洗\s*", "", (seed or "").strip()).strip()
-    out = []
+    token = (name or "").strip().lower()
+    if not token:
+        return False
+    for v in load_i18n().get("entries", {}).values():
+        if (v.get("zh") or "").strip().lower() == token:
+            return True
+    return False
+
+
+def _typo_hint_candidate(zh, want_prime):
+    """作用：按用户是否写了 Prime 简写，给出词库里确实存在的候选名。
+
+    参数 zh: 词库中的候选中文名；want_prime: 用户输入带了 p / pr / Prime 后缀。
+    返回: 候选中文名；want_prime 且「zh + Prime」在词库里存在时补 Prime，否则返回原名称。
+    副作用: 无（只读本地词库）。
+    """
+    if not want_prime or zh.endswith(" Prime"):
+        return zh
+    cand = zh + " Prime"
+    return cand if is_known_zh_name(cand) else zh
+
+
+def keyword_typo_hints(seed, limit=TYP_HINT_LIMIT, usage=None):
+    """作用：关键词写错时生成「是不是想查」候选（别名表 + 词库相近名，按使用量降序）。
+
+    参数 seed: 用户输入的查询名（可带 0洗 前缀与 p / pr / Prime 后缀）；
+          limit: 最多返回条数，默认 TYP_HINT_LIMIT(20)；
+          usage: 可选使用量字典 {规范中文名: 次数}，None 时读 KEYWORD_USAGE_FILE。
+    返回: 中文候选名列表（使用量高的在前；同次数按别名优先、接近程度排序）。
+    副作用: 无（只读别名表、使用量 JSON 与本地词库，不发网络请求、不改写查询）。
+    说明: 别名表只用于提示，绝不介入查询归一；用户必须自己发正确名称才算明确查询意图。
+    """
+    text = re.sub(r"^0洗\s*", "", (seed or "").strip()).strip()
+    want_prime = bool(_RIVEN_PRIME_ABBR_CHINESE_RE.match(text)
+                      or _RIVEN_PRIME_ABBR_ASCII_RE.match(text)
+                      or _RIVEN_TRAILING_PRIME_RE.search(text))
+    base = normalize_riven_prime_abbrev(text)
+    core = _RIVEN_TRAILING_PRIME_RE.sub("", base).strip()
+    usage = get_keyword_usage() if usage is None else usage
+    cands = []
     for wrong, right in get_riven_typo_aliases().items():
         if wrong in base:
-            cand = normalize_riven_prime_abbrev(base.replace(wrong, right))
-            if cand and cand not in out:
-                out.append(cand)
-    for zh in suggest_close_names(base):
-        if zh not in out:
-            out.append(zh)
-    return out
+            cands.append((_typo_hint_candidate(right, want_prime), 0, len(cands)))
+    # 带 Prime 与不带 Prime 两种形态都可能匹配（如「丧铭 Prime」同时贴近「丧钟 Prime」「葬铭 Prime」），
+    # 合并去重后再按使用量排，避免只取一种形态漏掉候选。
+    close_names = []
+    for seed_form in (base, core):
+        for zh in suggest_close_names(seed_form, limit=limit):
+            if zh not in close_names:
+                close_names.append(zh)
+    for order, zh in enumerate(close_names):
+        cands.append((_typo_hint_candidate(zh, want_prime), 1, order))
+    cands.sort(key=lambda x: (x[1], x[2]))
+    out, seen = [], set()
+    for cand, priority, order in cands:
+        if cand in seen or not is_known_zh_name(cand):
+            continue
+        seen.add(cand)
+        out.append((cand, priority, order))
+    out.sort(key=lambda x: (-usage.get(x[0], 0), x[1], x[2]))
+    return [c[0] for c in out[:limit]]
+
+
+def riven_typo_hints(seed):
+    """作用：紫卡查询失败时生成「是不是想查」候选（兼容旧入口，等价于 keyword_typo_hints）。
+
+    参数 seed: 用户输入名（如「葬名 Prime」「葬明 Prime」）。
+    返回: 中文候选名列表（使用量降序，最多 TYP_HINT_LIMIT 条）。
+    副作用: 无（只读别名表、使用量 JSON 与本地词库，不发网络请求、不改写查询）。
+    """
+    return keyword_typo_hints(seed)
+
+
+def detect_keyword_typo(name, type_="item"):
+    """作用：在发真实查询前拦截高置信关键词错字，避免错词被中文子串匹配误查成别的物品。
+
+    参数 name: 用户输入的查询名（未展开 Prime 简写）；
+          type_: "riven" / "item"，仅用于报错文案里标注指令类型。
+    返回: 错误提示 str；确认输入无错字返回 None。
+    副作用: 无（只读别名表与本地词库，不发网络请求）。
+    说明: ① 命中别名表（含自动学习）即拦；② 词库精确中文名、合法部件查询、带 Prime 后缀的
+          已知本体不拦；③ 其余中文输入若以词库本体名打头、只多出 1~2 个非部件中文字
+          （如「托里德普」→「托里德」+「普」），判为关键词错字并只提示不代查。
+    """
+    text = re.sub(r"^0洗\s*", "", (name or "").strip()).strip()
+    if not text or not is_cjk(text):
+        return None
+    expanded = normalize_riven_prime_abbrev(text)
+    base = _RIVEN_TRAILING_PRIME_RE.sub("", expanded).strip()
+    for wrong in get_riven_typo_aliases():
+        if wrong in base:
+            return "「%s」可能是%s关键词写错（%s），请发正确名称" % (text, type_, wrong)
+    if is_known_zh_name(base) or is_known_zh_name(expanded):
+        return None
+    if resolve_item_parts_name(text)[0]:
+        return None
+    core = base[:-6].strip() if base.endswith(" Prime") else base
+    if not core or not is_cjk(core):
+        return None
+    for cand in suggest_close_names(core, limit=TYP_HINT_LIMIT):
+        if core.startswith(cand) and 1 <= len(core) - len(cand) <= 2:
+            tail = core[len(cand):]
+            if is_cjk(tail) and not any(p in tail for p in ("枪管", "枪机", "蓝图", "头部",
+                                                            "机体", "系统", "一套", "Prime")):
+                return "「%s」可能是%s关键词写错，请发正确名称" % (text, type_)
+    return None
+
+
+def typo_query_error(name, type_="item"):
+    """作用：把 detect_keyword_typo 的结果包成统一 error result。
+
+    参数 name: 用户输入的查询名；type_: "riven" / "item"。
+    返回: 命中错字时返回 permanent=True 的 error result dict；否则返回 None。
+    副作用: 无。
+    """
+    msg = detect_keyword_typo(name, type_)
+    if not msg:
+        return None
+    return {"served": "error", "entry": None, "error": True,
+            "errorMsg": msg, "retrying": False, "permanent": True}
 
 
 def related_query_hints(seed):
@@ -2638,11 +2803,10 @@ def format_reply(result):
             text = f"⚠️ 暂时查不到最新数据（{result.get('errorMsg', '未知错误')}）。{tip}"
         # 查不到也给提示：命中自有指令后关键词写错时优先给最接近的关键词（可复制指令），
         # 再附同主体其他相关查法；不相干输入两者都为空，不瞎猜。
-        hint_seed = result.get("raw") or result.get("en") or ""
-        if result.get("cmd_type") == "riven":
-            hint_seed = normalize_riven_prime_abbrev(hint_seed)
+        hint_seed = normalize_riven_prime_abbrev(result.get("raw") or result.get("en") or "")
         is_riven = result.get("cmd_type") == "riven"
-        close = riven_typo_hints(hint_seed) if is_riven else suggest_close_names(hint_seed)
+        # 物品与紫卡同属关键词错误：统一走别名 + 相近名候选，最多 20 条、使用量高的在前。
+        close = keyword_typo_hints(hint_seed, limit=TYP_HINT_LIMIT)
         learned = None
         if is_riven and len(suggest_close_names(hint_seed)) == 1:
             learned = auto_learn_riven_typo(hint_seed, suggest_close_names(hint_seed))

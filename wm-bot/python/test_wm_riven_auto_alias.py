@@ -22,12 +22,15 @@ class TestRivenAutoAlias(unittest.TestCase):
         self.path = Path(self.tmp.name) / "riven_typo_aliases.json"
         self.orig_file = wm.RIVEN_TYPO_ALIASES_FILE
         self.orig_cache = wm._RIVEN_TYPO_ALIASES_CACHE
+        self.orig_usage = wm.KEYWORD_USAGE_FILE
         wm.RIVEN_TYPO_ALIASES_FILE = self.path
         wm._RIVEN_TYPO_ALIASES_CACHE = (None, None)
+        wm.KEYWORD_USAGE_FILE = Path(self.tmp.name) / "keyword_usage.json"
 
     def tearDown(self):
         wm.RIVEN_TYPO_ALIASES_FILE = self.orig_file
         wm._RIVEN_TYPO_ALIASES_CACHE = self.orig_cache
+        wm.KEYWORD_USAGE_FILE = self.orig_usage
         self.tmp.cleanup()
 
     def test_default_alias_fallback_when_file_missing_or_broken(self):
@@ -118,6 +121,55 @@ class TestRivenAutoAlias(unittest.TestCase):
             self.assertEqual(r3["served"], "fresh")
             mocked.assert_called_once()
             self.assertEqual(mocked.call_args[0][0], "Epitaph Prime")
+
+    def test_item_branch_typo_hint_and_no_fetch(self):
+        from unittest import mock
+        with mock.patch.object(wm, "fetch_item") as mocked:
+            r = wm.get_cached_or_refresh("item", "葬名p")
+            self.assertEqual(r["served"], "error")
+            mocked.assert_not_called()
+        text = wm.format_reply({"served": "error", "permanent": True,
+                                "errorMsg": r["errorMsg"], "raw": "葬名p",
+                                "cmd_type": "item"})
+        self.assertIn("是不是想查", text)
+        self.assertIn("WM 葬铭 Prime", text)
+
+    def test_typo_prefix_guard_both_branches(self):
+        from unittest import mock
+        with mock.patch.object(wm, "fetch_item") as m_item, \
+                mock.patch.object(wm, "fetch_riven") as m_riven:
+            r_item = wm.get_cached_or_refresh("item", "托里德普p")
+            r_riven = wm.query_variant("riven", "0洗托里德普p", "reroll0")
+            self.assertEqual(r_item["served"], "error")
+            self.assertEqual(r_riven["served"], "error")
+            m_item.assert_not_called()
+            m_riven.assert_not_called()
+        t_item = wm.format_reply({"served": "error", "permanent": True,
+                                  "errorMsg": r_item["errorMsg"], "raw": "托里德普p",
+                                  "cmd_type": "item"})
+        t_riven = wm.format_reply({"served": "error", "permanent": True,
+                                   "errorMsg": r_riven["errorMsg"], "raw": "托里德普p",
+                                   "cmd_type": "riven", "variant": "reroll0"})
+        self.assertIn("  · WM 托里德", t_item)
+        self.assertIn("  · zk 0洗 托里德", t_riven)
+        # 正确名称仍正常查询，不误伤
+        with mock.patch.object(wm, "fetch_riven", return_value={"orders": []}) as mocked:
+            r_ok = wm.query_variant("riven", "0洗托里德p", "reroll0")
+            self.assertEqual(r_ok["served"], "fresh")
+            mocked.assert_called_once()
+            self.assertEqual(mocked.call_args[0][0], "Torid")
+
+    def test_multi_candidate_hints_usage_sorted_and_cap(self):
+        base = wm.keyword_typo_hints("丧铭 Prime")
+        self.assertEqual(base, ["丧钟 Prime", "葬铭 Prime"])
+        self.assertLessEqual(len(wm.keyword_typo_hints("丧铭 Prime", limit=20)), 20)
+        self.assertEqual(wm.record_keyword_usage("葬铭 Prime"), 1)
+        self.assertEqual(wm.record_keyword_usage("葬铭 Prime"), 2)
+        self.assertEqual(wm.get_keyword_usage()["葬铭 Prime"], 2)
+        self.assertEqual(wm.keyword_typo_hints("丧铭 Prime"), ["葬铭 Prime", "丧钟 Prime"])
+        text = wm.format_reply({"served": "error", "permanent": True, "errorMsg": "mock",
+                                "raw": "丧铭p", "cmd_type": "riven", "variant": "reroll0"})
+        self.assertLess(text.index("zk 0洗 葬铭 Prime"), text.index("zk 0洗 丧钟 Prime"))
 
 
 if __name__ == "__main__":
