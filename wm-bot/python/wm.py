@@ -829,12 +829,98 @@ def resolve_query_name(name):
 
 
 # 紫卡查询高频写法：玩家把 Prime 简写成 p / pr 贴在武器名后（葬名p / 托里德 pr / torid p），
-# 另收常见同音错字（葬名→葬铭）。只在紫卡名称解析入口归一，不动公共 resolve_query_name。
-_RIVEN_NAME_TYPO_ALIASES = {"葬名": "葬铭"}
+# 另收常见同音错字（葬名→葬铭）。别名独立存 JSON，不自动改写代码文件；
+# 只接在紫卡名称解析入口，不动公共 resolve_query_name，物品查询零回归。
+DEFAULT_RIVEN_TYPO_ALIASES = {"葬名": "葬铭"}
+RIVEN_TYPO_ALIASES_FILE = Path(
+    os.environ.get("WM_RIVEN_TYPO_ALIASES_FILE") or (DATA_DIR / "riven_typo_aliases.json"))
+RIVEN_TYPO_ALIASES_MAX = 200       # 自动学习上限，防误写无限膨胀
+_RIVEN_TYPO_ALIASES_CACHE = (None, None)   # (路径, 字典)，路径变化时自动重载
 _RIVEN_PRIME_ABBR_CHINESE_RE = re.compile(
     r"^(?P<base>.*[\u4e00-\u9fff])\s*(?P<abbr>pr|p)$", re.I)
 _RIVEN_PRIME_ABBR_ASCII_RE = re.compile(
     r"^(?P<base>.*[a-z])\s+(?P<abbr>pr|p)$", re.I)
+_RIVEN_TRAILING_PRIME_RE = re.compile(r"\s+prime$", re.I)
+_RIVEN_PURE_CJK_RE = re.compile(r"^[\u4e00-\u9fff]+$")
+
+
+def get_riven_typo_aliases(path=None):
+    """作用：读取紫卡查询错字别名表（独立 JSON，带进程内缓存）。
+
+    参数 path: 别名文件路径；None 表示用 RIVEN_TYPO_ALIASES_FILE。
+    返回: dict，键为错字、值为正确中文名；文件缺失/损坏时回退内置默认表。
+    副作用: 首次读取只读磁盘，不写文件、不发网络请求。
+    """
+    global _RIVEN_TYPO_ALIASES_CACHE
+    p = Path(path) if path else RIVEN_TYPO_ALIASES_FILE
+    cached_path, cached = _RIVEN_TYPO_ALIASES_CACHE
+    if cached_path == p and cached is not None:
+        return cached
+    raw = load_json(p, None)
+    if not isinstance(raw, dict):
+        aliases = dict(DEFAULT_RIVEN_TYPO_ALIASES)
+    else:
+        aliases = {k: v for k, v in raw.items()
+                   if isinstance(k, str) and isinstance(v, str) and k and v}
+    _RIVEN_TYPO_ALIASES_CACHE = (p, aliases)
+    return aliases
+
+
+def save_riven_typo_alias(wrong, right, path=None):
+    """作用：把一条新确认的「错字→正确名」追加进紫卡别名 JSON（原子写）。
+
+    参数 wrong: 用户写错的中文词；right: 词库中确实存在的正确中文名；
+          path: 别名文件路径，None 表示默认路径（测试可传临时路径）。
+    返回: bool，True 表示本次确实新增；已存在、超上限或写失败返回 False。
+    副作用: 原子覆盖别名 JSON、刷新进程内缓存；写失败只记日志、不影响主流程。
+    """
+    global _RIVEN_TYPO_ALIASES_CACHE
+    p = Path(path) if path else RIVEN_TYPO_ALIASES_FILE
+    aliases = dict(get_riven_typo_aliases(p))
+    if aliases.get(wrong) == right or wrong in aliases or len(aliases) >= RIVEN_TYPO_ALIASES_MAX:
+        return False
+    aliases[wrong] = right
+    try:
+        save_json(p, aliases)
+    except Exception as exc:
+        _log("紫卡错字别名落盘失败：%s: %s" % (type(exc).__name__, exc))
+        return False
+    if p == RIVEN_TYPO_ALIASES_FILE:
+        _RIVEN_TYPO_ALIASES_CACHE = (p, aliases)
+    return True
+
+
+def auto_learn_riven_typo(seed, close, path=None):
+    """作用：唯一高置信候选时，把「错字→正确名」自动记进紫卡别名表。
+
+    参数 seed: 归一后的用户查询名（如「葬明 Prime」）；
+          close: suggest_close_names 返回的候选中文名列表；
+          path: 别名文件路径，None 表示默认路径（测试可传临时路径）。
+    返回: (错字, 正确名) 表示本次自动记住；不满足高置信条件返回 None。
+    副作用: 命中时原子追加别名 JSON；纯本地判定，不发网络请求。
+    说明: 高置信判据 = 候选唯一 + 去掉 Prime 后错字与候选均为纯中文、等长、
+          首字相同、仅单字替换 + 错字不是词库本体名 + 候选在词库可翻译。
+    """
+    if len(close) != 1:
+        return None
+    wrong = _RIVEN_TRAILING_PRIME_RE.sub("", (seed or "").strip()).strip()
+    right = _RIVEN_TRAILING_PRIME_RE.sub("", close[0].strip()).strip()
+    if not wrong or not right or wrong == right:
+        return None
+    if not (_RIVEN_PURE_CJK_RE.match(wrong) and _RIVEN_PURE_CJK_RE.match(right)):
+        return None
+    if len(wrong) < 2 or len(wrong) != len(right) or wrong[0] != right[0]:
+        return None
+    if sum(1 for a, b in zip(wrong, right) if a != b) != 1:
+        return None
+    entries = load_i18n().get("entries", {})
+    if any((v.get("zh") or "").strip() == wrong for v in entries.values()):
+        return None
+    if not translate_zh_to_en(right):
+        return None
+    if save_riven_typo_alias(wrong, right, path):
+        return wrong, right
+    return None
 
 
 def normalize_riven_prime_abbrev(name):
@@ -842,12 +928,12 @@ def normalize_riven_prime_abbrev(name):
 
     参数 name: 用户输入的紫卡查询名（如「葬名p」「葬名 pr」「托里德p」「torid p」）。
     返回: 归一后的名称字符串；无错字/简写时原样返回。
-    副作用: 无（纯字符串处理，不读写词库、不发网络请求）。
+    副作用: 无（纯字符串处理，只读别名缓存，不发网络请求）。
     说明: 只在紫卡名称解析入口调用，不动公共 resolve_query_name，物品查询零回归；
           简写须前接中文或由空格分隔的英文词，避免把英文词尾字母误当简写。
     """
     text = (name or "").strip()
-    for wrong, right in _RIVEN_NAME_TYPO_ALIASES.items():
+    for wrong, right in get_riven_typo_aliases().items():
         if wrong in text:
             text = text.replace(wrong, right)
     m = _RIVEN_PRIME_ABBR_CHINESE_RE.match(text) or _RIVEN_PRIME_ABBR_ASCII_RE.match(text)
@@ -2535,6 +2621,11 @@ def format_reply(result):
         if result.get("cmd_type") == "riven":
             hint_seed = normalize_riven_prime_abbrev(hint_seed)
         close = suggest_close_names(hint_seed)
+        learned = None
+        if result.get("cmd_type") == "riven" and len(close) == 1:
+            learned = auto_learn_riven_typo(hint_seed, close)
+            if learned:
+                _log("已自动记住紫卡错字别名：%s -> %s" % learned)
         hints = related_query_hints(hint_seed)
         if close:
             prefix = "zk " if result.get("cmd_type") == "riven" else "WM "
@@ -2542,6 +2633,8 @@ def format_reply(result):
                 prefix += "0洗 "
             typo_lines = ["── 是不是想查（关键词可能有误）──"]
             typo_lines += ["  · " + prefix + zh for zh in close]
+            if learned:
+                typo_lines.append("  （已自动记住「%s」→「%s」，下次直接查）" % learned)
             hints = typo_lines + hints
         return text + ("\n\n" + "\n".join(hints) if hints else "")
     entry = result.get("entry")

@@ -523,6 +523,21 @@ class TestItemPartsName(unittest.TestCase):
 class TestRelatedQueryHints(unittest.TestCase):
     """相关查法提示：查询成功/失败都给同主体其他可查条目，紫卡与不相干输入零回归。"""
 
+    def setUp(self):
+        # 失败回复可能触发自动学习，隔离到临时别名文件，不污染真实词库
+        import tempfile
+        from pathlib import Path
+        self._tmp = tempfile.TemporaryDirectory()
+        self._orig_file = wm.RIVEN_TYPO_ALIASES_FILE
+        self._orig_cache = wm._RIVEN_TYPO_ALIASES_CACHE
+        wm.RIVEN_TYPO_ALIASES_FILE = Path(self._tmp.name) / "riven_typo_aliases.json"
+        wm._RIVEN_TYPO_ALIASES_CACHE = (None, None)
+
+    def tearDown(self):
+        wm.RIVEN_TYPO_ALIASES_FILE = self._orig_file
+        wm._RIVEN_TYPO_ALIASES_CACHE = self._orig_cache
+        self._tmp.cleanup()
+
     def test_hint_on_hit_same_body_parts(self):
         # 命中部件后提示同主体其他部件/蓝图，且排除当前条目本身
         hints = wm.related_query_hints("Dethcube Prime Cerebrum")
