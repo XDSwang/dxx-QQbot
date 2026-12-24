@@ -2670,7 +2670,7 @@ def _body_lines(result, entry):
         if o.get("bidOnly"):
             extra.append("仅竞价")
         tail = (" · " + " · ".join(extra)) if extra else ""
-        lines.append(f"{i}. {pre}{o['seller']} — {o['price']} 铂金 ×{o.get('quantity', 1)}{tail}")
+        lines.append(f"{i}. {pre}{o['seller']} — {o['price']} 铂金 数量×{o.get('quantity', 1)}{tail}")
     ts = entry.get("ts", 0)
     mins = max(0, int((time.time() * 1000 - ts) / 60000)) if ts else 0
     hm = f"{mins // 60}小时{mins % 60}分" if mins >= 60 else f"{mins}分钟"

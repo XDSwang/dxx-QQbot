@@ -417,6 +417,22 @@ class TestReplyText(unittest.TestCase):
         self.assertIn("筛选：双爆+多", text)
         self.assertIn("没有同时满足全部词条的挂单", text)
 
+    def test_order_quantity_label(self):
+        """明细行数量须带「数量」二字，避免把 ×1 误读成价格 1。"""
+        result = {"served": "fresh", "en": "Volatile Rebound", "zh": "易爆反弹", "entry": {
+            "type": "item", "name": "Volatile Rebound", "zh": "易爆反弹",
+            "data": {"price": 8, "count": 1, "orders": [
+                {"seller": "hunluan1", "price": 8, "quantity": 1, "status": "ingame"}],
+                "stats": {"ingame": 1, "online": 0, "offline": 0},
+                "totalCount": 1,
+                "stats_ref": {"min": 8, "median": 8, "mode": 8, "mode_count": 1,
+                              "average": 8, "highest": 8, "sample_count": 1}},
+            "source": "https://warframe.market/items/volatile_rebound",
+            "lastUpdated": "2026-12-24T11:11:42Z", "ts": 0,
+        }}
+        text = wm.reply_body(result)
+        self.assertIn("1. 🟢 hunluan1 — 8 铂金 数量×1", text)
+
 
 class TestVariantFilter(unittest.TestCase):
     """变体筛选（0洗紫卡 / 满级赋能 / 光辉遗物）离线单测。"""
