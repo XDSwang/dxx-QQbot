@@ -812,8 +812,9 @@ def resolve_item_parts_name(name):
 def resolve_query_name(name):
     """把用户输入的名称归一为 (英文查询名, 中文展示名, 错误信息)。
     含中文 -> 查本地翻译表翻成英文；纯英文 -> 尝试取中文展示名（无则 None）。
+    先展开末尾 p/pr -> Prime 简写，物品与紫卡共用，避免「压迫点p」查成普通版。
     """
-    name = (name or "").strip()
+    name = normalize_riven_prime_abbrev(name)
     if is_cjk(name):
         # 部件词查询（"死亡魔方 头部"等）：先按真实部件条目反查，查不到再走原整串翻译。
         part_en, part_zh, _ = resolve_item_parts_name(name)
@@ -828,9 +829,9 @@ def resolve_query_name(name):
     return name, translate_en_to_zh(name), None
 
 
-# 紫卡查询高频写法：玩家把 Prime 简写成 p / pr 贴在武器名后（葬名p / 托里德 pr / torid p），
-# 另收常见同音错字（葬名→葬铭）。别名独立存 JSON，不自动改写代码文件；
-# 只接在紫卡名称解析入口，不动公共 resolve_query_name，物品查询零回归。
+# 玩家高频写法：把 Prime 简写成 p / pr 贴在名称后（压迫点p / 托里德 pr / torid p），
+# 物品与紫卡共用同一归一；另收常见同音错字（葬名→葬铭），别名独立存 JSON，
+# 且只喂提示、绝不介入查询归一（提示与执行分离）。
 DEFAULT_RIVEN_TYPO_ALIASES = {"葬名": "葬铭"}
 RIVEN_TYPO_ALIASES_FILE = Path(
     os.environ.get("WM_RIVEN_TYPO_ALIASES_FILE") or (DATA_DIR / "riven_typo_aliases.json"))
@@ -970,14 +971,14 @@ def auto_learn_riven_typo(seed, close, path=None):
 
 
 def normalize_riven_prime_abbrev(name):
-    """紫卡查询专用：把末尾 Prime 简写 p / pr 展开成 Prime（不替换同音错字）。
+    """把名称末尾的 Prime 简写 p / pr 展开成 Prime（物品与紫卡共用，不替换同音错字）。
 
-    参数 name: 用户输入的紫卡查询名（如「葬名p」「葬名 pr」「托里德p」「torid p」）。
+    参数 name: 用户输入的物品 / 紫卡查询名（如「压迫点p」「葬名 pr」「torid p」）。
     返回: 归一后的名称字符串；无简写时原样返回。
     副作用: 无（纯字符串处理，不发网络请求）。
-    说明: 只在紫卡名称解析入口调用，不动公共 resolve_query_name，物品查询零回归；
-          简写须前接中文或由空格分隔的英文词，避免把英文词尾字母误当简写。
-          同音错字只用于纠错提示（见 riven_typo_hints），绝不在这里自动改写后
+    说明: 函数名沿用历史命名，现由 resolve_query_name 与 resolve_riven_weapon_name
+          共同调用；简写须前接中文或由空格分隔的英文词，避免把英文词尾字母误当简写。
+          同音错字只用于纠错提示（见 keyword_typo_hints），绝不在这里自动改写后
           直接执行查询——真查询必须由用户自己发正确名称才算明确意图。
     """
     text = (name or "").strip()

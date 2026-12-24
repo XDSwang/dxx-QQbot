@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -170,6 +171,62 @@ class TestRivenAutoAlias(unittest.TestCase):
         text = wm.format_reply({"served": "error", "permanent": True, "errorMsg": "mock",
                                 "raw": "丧铭p", "cmd_type": "riven", "variant": "reroll0"})
         self.assertLess(text.index("zk 0洗 葬铭 Prime"), text.index("zk 0洗 丧钟 Prime"))
+
+
+class TestPrimeAbbrevItemBranch(unittest.TestCase):
+    """物品与紫卡共用 p/pr→Prime 简写，防止「压迫点p」落到普通版个位数报价。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.orig_cache = wm.CACHE_FILE
+        self.orig_usage = wm.KEYWORD_USAGE_FILE
+        wm.CACHE_FILE = Path(self.tmp.name) / "cache.json"
+        wm.KEYWORD_USAGE_FILE = Path(self.tmp.name) / "keyword_usage.json"
+
+    def tearDown(self):
+        wm.CACHE_FILE = self.orig_cache
+        wm.KEYWORD_USAGE_FILE = self.orig_usage
+        self.tmp.cleanup()
+
+    def test_prime_abbrev_on_item_resolves_primed_mod(self):
+        cases = {
+            "压迫点p": ("Primed Pressure Point", "压迫点 Prime"),
+            "压迫点pr": ("Primed Pressure Point", "压迫点 Prime"),
+            "持久力p": ("Primed Continuity", "持久力 Prime"),
+            "抵近射击pr": ("Primed Point Blank", "抵近射击 Prime"),
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(wm.resolve_query_name(raw), expected + (None,))
+
+    def test_prime_abbrev_does_not_break_exact_names(self):
+        self.assertEqual(wm.resolve_query_name("压迫点"), ("Pressure Point", "压迫点", None))
+        self.assertEqual(wm.resolve_query_name("压迫点 Prime"),
+                         ("Primed Pressure Point", "压迫点 Prime", None))
+        self.assertEqual(wm.resolve_query_name("Pressure Point"),
+                         ("Pressure Point", "压迫点", None))
+
+    def test_item_query_with_prime_abbrev_skips_base_item_cache(self):
+        from unittest import mock
+        now = int(time.time() * 1000)
+        cache = {"entries": {
+            "item:pressure point": {
+                "type": "item", "name": "Pressure Point", "zh": "压迫点",
+                "data": {"price": 1, "orders": [{"seller": "low", "price": 1}]},
+                "lastUpdated": "2026-12-24T00:00:00Z", "ts": now, "status": "ok",
+            },
+            "item:primed pressure point": {
+                "type": "item", "name": "Primed Pressure Point", "zh": "压迫点 Prime",
+                "data": {"price": 30, "orders": [{"seller": "real", "price": 30}]},
+                "lastUpdated": "2026-12-24T00:00:00Z", "ts": now, "status": "ok",
+            },
+        }}
+        wm.CACHE_FILE.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+        with mock.patch.object(wm, "fetch_item") as mocked:
+            r = wm.get_cached_or_refresh("item", "压迫点p")
+            mocked.assert_not_called()
+        self.assertEqual(r["en"], "Primed Pressure Point")
+        self.assertEqual(r["entry"]["data"]["price"], 30)
 
 
 if __name__ == "__main__":
