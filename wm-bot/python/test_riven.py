@@ -539,6 +539,24 @@ class TestOnnxOcrBridge(unittest.TestCase):
         self.assertIn("_ocr_image_to_text(img_path)", source)
         self.assertNotIn("ocr_card", source)
 
+    def test_ocr_engine_dependency_is_lazy(self):
+        # 缺 onnx_ocr_lite 的环境不应让整条 official_flow 导入链崩掉；
+        # 真正调用 OCR 时才因缺包抛错交给上层兜底，不回退内嵌 OCR。
+        import ast
+        import inspect
+        import sys
+        from qbot.flows import ocr_engine_flow
+
+        tree = ast.parse(inspect.getsource(ocr_engine_flow))
+        top_imports = [n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))]
+        self.assertFalse(any("onnx_ocr_lite" in ast.dump(n) for n in top_imports))
+        with self.assertRaises(ValueError):
+            ocr_engine_flow.ocr_engine_flow_run(None)
+        fake_img = type("FakeImage", (), {"convert": lambda self, mode: self})()
+        with mock.patch.dict(sys.modules, {"onnx_ocr_lite": None}):
+            with self.assertRaises(ModuleNotFoundError):
+                ocr_engine_flow.ocr_engine_flow_run(fake_img)
+
 
 class TestLuperGrading(unittest.TestCase):
     """外部 luper 评级：映射 / 请求构造 / 渲染 / 降级，全部离线 mock。"""
