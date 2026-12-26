@@ -9,6 +9,7 @@
 import os
 import sys
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -101,6 +102,26 @@ class TestFetchItemPrimeFallback(unittest.TestCase):
         with self.assertRaises(wm.ItemNotFound) as ctx:
             wm.fetch_item("Burston")
         self.assertIn("burston_prime_set", str(ctx.exception))
+
+
+class TestArcaneWordOrder(unittest.TestCase):
+    """「赋能XX」语序与词库「XX 赋能」互认，不被短子串「复仇」截胡。"""
+
+    def test_arcane_prefix_word_order(self):
+        self.assertEqual(wm.resolve_query_name("赋能复仇者"),
+                         ("Arcane Avenger", "赋能复仇者", None))
+        self.assertEqual(wm.resolve_query_name("赋能充沛"),
+                         ("Arcane Energize", "赋能充沛", None))
+        self.assertEqual(wm.resolve_query_name("复仇者 赋能"),
+                         ("Arcane Avenger", "复仇者 赋能", None))
+
+    def test_rank5_variant_uses_arcane_target(self):
+        cmd = wm.parse_command("wm 满级赋能复仇者")
+        self.assertEqual(cmd["variant"], "rank5")
+        with mock.patch.object(wm, "fetch_item", return_value={"price": 80, "orders": []}) as fi:
+            wm.query_variant("item", cmd["name"], cmd["variant"])
+        self.assertEqual(fi.call_args[0][0], "Arcane Avenger")
+        self.assertEqual(fi.call_args[1]["variant"], "rank5")
 
 
 if __name__ == "__main__":

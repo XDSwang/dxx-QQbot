@@ -682,10 +682,17 @@ def lookup_i18n(token):
     entries = load_i18n().get("entries", {})
     if token in entries:
         return entries[token]
-    # 中文名精确匹配优先：「螺钉步枪Prime」必须命中 Prime 版，不能被「螺钉步枪」先截胡
+    # 中文名精确匹配优先：「螺钉步枪Prime」必须命中 Prime 版，不能被「螺钉步枪」先截胡。
+    # 赋能类词库规范名为「XX 赋能」（如「复仇者 赋能」），玩家常倒装写「赋能XX」；
+    # 去空格后把「赋能XX」转成「XX赋能」一并精确匹配，避免「赋能复仇者」
+    # 落在后面的中文子串匹配里被短词「复仇」截胡成 Revenge。
+    compact = re.sub(r"\s+", "", token)
+    exact_keys = [compact]
+    if compact.startswith("赋能") and len(compact) > 2:
+        exact_keys.append(compact[2:] + "赋能")
     for v in entries.values():
-        zh = (v.get("zh") or "").lower()
-        if zh and zh == token:
+        zh = re.sub(r"\s+", "", (v.get("zh") or "").lower())
+        if zh and zh in exact_keys:
             return v
     # 子串匹配取「最长命中」：避免 "Boltor Prime Set" 被 "boltor"、
     # "螺钉步枪Prime" 被 "螺钉步枪" 这类基础名截胡。
