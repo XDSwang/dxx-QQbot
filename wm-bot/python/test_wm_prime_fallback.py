@@ -124,5 +124,42 @@ class TestArcaneWordOrder(unittest.TestCase):
         self.assertEqual(fi.call_args[1]["variant"], "rank5")
 
 
+class TestLexiconWordOrderFamilies(unittest.TestCase):
+    """词库修饰词前置/后置、间隔号等多族语序变体均走精确匹配，不被短子串截胡。"""
+
+    def test_primed_prefix_word_order(self):
+        """Primed 模组「PrimeXX」应命中 Primed XX，不落到普通版。"""
+        cases = {
+            "Prime压迫点": "Primed Pressure Point",
+            "Prime 压迫点": "Primed Pressure Point",
+            "Primed压迫点": "Primed Pressure Point",
+            "Prime持久力": "Primed Continuity",
+            "Prime川流不息": "Primed Flow",
+            "Prime低温弹头": "Primed Cryo Rounds",
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(wm.resolve_query_name(raw)[0], expected)
+
+    def test_arcane_dot_and_suffix_word_order(self):
+        """「赋能·XX」去间隔号或倒装为「XX赋能」都应命中具体赋能。"""
+        for raw in ("赋能·卫士", "赋能卫士", "卫士赋能"):
+            with self.subTest(raw=raw):
+                self.assertEqual(wm.resolve_query_name(raw)[0], "Arcane Bodyguard")
+        self.assertEqual(wm.resolve_query_name("主武充能赋能")[0],
+                         "Arcane Primary Charger")
+
+    def test_other_modifier_word_order_families(self):
+        """遗物、秘奥头盔、镀层等修饰词族倒装同样命中精确词条。"""
+        cases = {
+            "遗物古纪H2": "Lith H2 Relic",
+            "秘奥头盔震击": "Arcane Thrak Helmet",
+            "地狱弹膛镀层": "Galvanized Hell",
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(wm.resolve_query_name(raw)[0], expected)
+
+
 if __name__ == "__main__":
     unittest.main()

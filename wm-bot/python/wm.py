@@ -667,11 +667,85 @@ def _whole_word_in(word, text):
         start = i + 1
 
 
+# 中文规范名里的空格 / 间隔号统一归一（如「赋能·卫士」↔「赋能卫士」）
+_ZH_NAME_SEP_RE = re.compile(r"[\s·]+")
+_ZH_MODIFIER_MIN_COUNT = 5          # 修饰词族最低词条数，防偶发词误当修饰词
+_ZH_NAME_INDEX_CACHE = {}           # 单元素缓存：词库指纹 -> (精确索引, 前置修饰词集, 后置修饰词集)
+
+
+def _zh_name_index(entries):
+    """作用：构建中文规范名精确索引与高频修饰词集合，按词库文件指纹缓存。
+
+    参数：entries = load_i18n() 的 entries 字典。
+    返回：(exact_map, prefix_mods, suffix_mods)；exact_map 键为去空格/间隔号的紧凑小写中文名，
+          值为原翻译条目；prefix_mods / suffix_mods 为词库里高频出现在首/尾的修饰词集合。
+    副作用：只读词库路径 stat 并更新进程内单元素缓存，不写盘、不发网络请求。
+    """
+    p = _i18n_path()
+    try:
+        st = p.stat()
+        key = (str(p), st.st_mtime_ns, st.st_size, len(entries))
+    except OSError:
+        key = None
+    cached = _ZH_NAME_INDEX_CACHE.get(key) if key is not None else None
+    if cached is not None:
+        return cached
+    exact_map = {}
+    lead, trail = collections.Counter(), collections.Counter()
+    for v in entries.values():
+        zh = (v.get("zh") or "").strip()
+        if not zh:
+            continue
+        compact = _ZH_NAME_SEP_RE.sub("", zh.lower())
+        exact_map.setdefault(compact, v)
+        toks = _ZH_NAME_SEP_RE.split(zh.lower())
+        if len(toks) >= 2:
+            lead[toks[0]] += 1
+            trail[toks[-1]] += 1
+    prefix_mods = frozenset(t for t, n in lead.items()
+                            if n >= _ZH_MODIFIER_MIN_COUNT and is_cjk(t))
+    suffix_mods = frozenset(t for t, n in trail.items()
+                            if n >= _ZH_MODIFIER_MIN_COUNT
+                            and (is_cjk(t) or t in ("prime", "set")))
+    index = (exact_map, prefix_mods, suffix_mods)
+    if key is not None:
+        _ZH_NAME_INDEX_CACHE.clear()
+        _ZH_NAME_INDEX_CACHE[key] = index
+    return index
+
+
+def _zh_word_order_candidates(compact, prefix_mods, suffix_mods):
+    """作用：按词库修饰词前/后置两族，给用户输入生成语序倒装的精确匹配候选。
+
+    参数：compact = 去空格/间隔号的小写输入；prefix_mods = 高频前置修饰词集合；
+          suffix_mods = 高频后置修饰词集合。
+    返回：候选紧凑中文名列表（顺序即优先级，不含原输入本身）。
+    副作用：无（纯字符串处理，只喂 lookup_i18n 做精确匹配，绝不进子串兜底）。
+    """
+    out = []
+    for m in suffix_mods:
+        if compact.startswith(m) and len(compact) > len(m) + 1:
+            cand = compact[len(m):] + m
+            if cand not in out:
+                out.append(cand)
+    if compact.startswith("primed") and len(compact) > 7:
+        cand = compact[6:] + "prime"
+        if cand not in out:
+            out.append(cand)
+    for m in prefix_mods:
+        if compact.endswith(m) and len(compact) > len(m) + 1:
+            cand = m + compact[:-len(m)]
+            if cand not in out:
+                out.append(cand)
+    return out
+
+
 def lookup_i18n(token):
     """按英文或中文名（可带多余词）查出翻译条目 {en,zh,src}；查不到返回 None。
 
     键是英文名（小写），但用户可能输入中文名 —— 这里同时做：
-      1) 精确键匹配；2) 中文名精确匹配（必须排在子串前，否则 Prime 后缀被基础名截胡）；
+      1) 精确键匹配；2) 中文名精确匹配（含修饰词前/后置语序变体与间隔号归一，
+         必须排在子串前，否则 Prime / 赋能等被基础名截胡）；
       3) 英文完整词匹配（词两边非英文字母，不取裸子串）；4) 中文子串匹配。
     这样 `翻译 螺钉步枪`、`翻译 螺钉步枪Prime` 与 `翻译 Boltor` 都能各命中对应条目；
     且紫卡名 `Cori-cronican` 里的 `cr` 不会被当成「星币」缩写抢走整串翻译。
@@ -683,16 +757,15 @@ def lookup_i18n(token):
     if token in entries:
         return entries[token]
     # 中文名精确匹配优先：「螺钉步枪Prime」必须命中 Prime 版，不能被「螺钉步枪」先截胡。
-    # 赋能类词库规范名为「XX 赋能」（如「复仇者 赋能」），玩家常倒装写「赋能XX」；
-    # 去空格后把「赋能XX」转成「XX赋能」一并精确匹配，避免「赋能复仇者」
-    # 落在后面的中文子串匹配里被短词「复仇」截胡成 Revenge。
-    compact = re.sub(r"\s+", "", token)
-    exact_keys = [compact]
-    if compact.startswith("赋能") and len(compact) > 2:
-        exact_keys.append(compact[2:] + "赋能")
-    for v in entries.values():
-        zh = re.sub(r"\s+", "", (v.get("zh") or "").lower())
-        if zh and zh in exact_keys:
+    # 词库中修饰词有前置（赋能·卫士 / 镀层 地狱弹膛）与后置（复仇者 赋能 / 压迫点 Prime /
+    # 古纪 H2 遗物）两族，玩家常按英文语序倒装；只对「精确词条」做语序互认，
+    # 避免「赋能复仇者」「Prime压迫点」「卫士赋能」落在子串兜底里被短词截胡。
+    compact = _ZH_NAME_SEP_RE.sub("", token)
+    exact_map, prefix_mods, suffix_mods = _zh_name_index(entries)
+    exact_keys = [compact] + _zh_word_order_candidates(compact, prefix_mods, suffix_mods)
+    for key in exact_keys:
+        v = exact_map.get(key)
+        if v:
             return v
     # 子串匹配取「最长命中」：避免 "Boltor Prime Set" 被 "boltor"、
     # "螺钉步枪Prime" 被 "螺钉步枪" 这类基础名截胡。
