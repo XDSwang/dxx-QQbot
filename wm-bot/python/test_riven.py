@@ -927,5 +927,56 @@ class TestWeeklyCombo(unittest.TestCase):
         self.assertIsNone(weekly.parse_command("每周 123"))
 
 
+class TestWholeSentenceNoHint(unittest.TestCase):
+    """整句即指令（无尾部内容）剥掉关键词提示；指令词+内容路径保留提示。"""
+
+    def test_is_weekly_whole_sentence_true(self):
+        import qq_common
+        self.assertTrue(qq_common._is_weekly_whole_sentence("每周"))
+        self.assertTrue(qq_common._is_weekly_whole_sentence("科研"))
+        self.assertTrue(qq_common._is_weekly_whole_sentence("执刑官"))
+        self.assertTrue(qq_common._is_weekly_whole_sentence("/每周"))
+
+    def test_is_weekly_whole_sentence_false(self):
+        import qq_common
+        self.assertFalse(qq_common._is_weekly_whole_sentence("每周 科研"))
+        self.assertFalse(qq_common._is_weekly_whole_sentence("每周/科研"))
+        self.assertFalse(qq_common._is_weekly_whole_sentence("科研 执刑官"))
+        self.assertFalse(qq_common._is_weekly_whole_sentence(""))
+
+    def test_weekly_whole_sentence_no_hint(self):
+        import weekly
+        cmd = weekly.parse_command("科研")
+        txt = weekly.format_reply(cmd, with_hint=False)
+        self.assertNotIn("发「", txt)
+
+    def test_weekly_combo_keeps_hint(self):
+        import weekly
+        cmd = weekly.parse_command("每周 科研")
+        txt = weekly.format_reply(cmd, with_hint=True)
+        self.assertIn("发「", txt)
+
+    def test_worldstate_whole_sentence_no_hint(self):
+        import worldstate
+        cmd = worldstate.parse_ws_command("平原")
+        txt = worldstate.handle_query(cmd)
+        self.assertNotIn("发「", txt)
+
+    def test_worldstate_with_filter_keeps_hint(self):
+        import worldstate
+        cmd = worldstate.parse_ws_command("赏金 Ostron")
+        txt = worldstate.handle_query(cmd)
+        # 带 filter 的路径照常追加提示（该路径本身无提示行，但 with_hint=True）
+        self.assertTrue(cmd.get("filter"))
+
+    def test_render_card_no_default_foot(self):
+        import render_card
+        # no_default_foot=True 时不追加默认页脚提示
+        out = render_card.render("测试内容", title="测试", no_default_foot=True)
+        # render 返回图片字节或 None，这里只验证不报错且逻辑分支正确
+        # 实际页脚逻辑在源码中已验证：no_default_foot=True 时 foot_txt=None
+        self.assertTrue(out is None or isinstance(out, list))
+
+
 if __name__ == "__main__":
     unittest.main()

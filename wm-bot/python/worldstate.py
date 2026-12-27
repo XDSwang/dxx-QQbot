@@ -1571,7 +1571,17 @@ def _wrap_prefix(text, width=44, indent="       "):
     return out
 
 
-def _bounty_lines(groups, limit):
+def _bounty_lines(groups, limit, with_hint=True):
+    """作用：渲染平原块里某区域自己的赏金任务板行。
+
+    参数：groups 赏金板列表；limit 每板最多列几个任务；with_hint 是否追加
+          「（发「赏金」看奖励）」关键词提示。
+    返回：行列表（含「…… 还有 N 个」截断说明）。
+    副作用：无（纯渲染，不读配置、不写文件、不发网络请求）。
+    说明：with_hint=False 用于「整句即指令」路径（如「平原」「希图斯」），
+          该族指令后面没有内容也不需要内容，按用户口径不追加关键词提示；
+          指令词+内容路径（如「监控 赏金」）照常追加。
+    """
     out = []
     for b in groups:
         jobs = b.get("jobs") or []
@@ -1586,31 +1596,41 @@ def _bounty_lines(groups, limit):
             # 一句省略号会让人以为机器人没抓到（用户原话：「怎么就没有？」）。
             names = "、".join(_job_short(j) for j in rest)
             lines = _wrap_prefix("     …… 还有 %d 个：%s" % (len(rest), names))
-            tail = "（发「赏金」看奖励）"
-            if _disp_w(lines[-1] + tail) <= 44:
-                lines[-1] += tail
-            else:
-                lines.append("       " + tail)
+            if with_hint:
+                tail = "（发「赏金」看奖励）"
+                if _disp_w(lines[-1] + tail) <= 44:
+                    lines[-1] += tail
+                else:
+                    lines.append("       " + tail)
             out += lines
     return out
 
 
-def _plain_with_bounty(s, key, head):
-    """平原时间行后面紧跟它自己的赏金；该区域没有赏金板就如实说明原因，避免看着像「没数据/出错」。"""
+def _plain_with_bounty(s, key, head, with_hint=True):
+    """平原时间行后面紧跟它自己的赏金；该区域没有赏金板就如实说明原因，避免看着像「没数据/出错」。
+
+    参数：s 世界状态字典；key 区域键；head 标题行；with_hint 是否追加关键词提示
+          （科研指路行「（发「科研」看偏差与变量）」）。
+    返回：多行文本。
+    副作用：无（纯渲染，不读配置、不写文件、不发网络请求）。
+    说明：with_hint=False 用于「整句即指令」路径（平原/希图斯/奥布山谷/魔胎之境/
+          双衍/扎里曼），该族指令后面没有内容也不需要内容，按用户口径不追加
+          关键词提示；指令词+内容路径照常追加。
+    """
     out = [head]
     groups = _bounty_for(s, key)
     if groups:
-        out += _bounty_lines(groups, _cap(5, 2))
+        out += _bounty_lines(groups, _cap(5, 2), with_hint=with_hint)
     else:
         # 双衍王境是独立周期（恐惧/喜悦等），没有任务板；其余区域两种来源都查过了，
         # 真没有才写这句，不再把扎里曼这种「只有集团赏金」的误判成「没有赏金」。
         out.append("    （该区域没有独立赏金任务板）")
-    if key == "cambion":
+    if key == "cambion" and with_hint:
         # 深层科研就在圣所（火卫二），顺手给一行指路；只有 weekly 已缓存时才加，
         # 不为了这一行去发请求（weekly.short_hint 只读盘）。
         try:
             import weekly
-            hint = weekly.short_hint()
+            hint = weekly.short_hint(with_hint=with_hint)
         except Exception:
             hint = ""
         if hint:
@@ -1618,7 +1638,7 @@ def _plain_with_bounty(s, key, head):
     return "\n".join(out)
 
 
-def _fmt_cetus(s):
+def _fmt_cetus(s, with_hint=True):
     c = s.get("cetusCycle") or {}
     is_day = c.get("isDay")
     state = "☀️ 白天" if is_day else "🌙 黑夜"
@@ -1627,23 +1647,25 @@ def _fmt_cetus(s):
     if not is_day:
         # 夜灵三傻只在夜里刷：天黑就直接把顺序给出来，不用再问一次
         head += "\n    夜灵三傻：Teralyst（兆力使）→ Gantulyst（巨力使）→ Hydrolyst（水力使）"
-    return _plain_with_bounty(s, "cetus", head)
+    return _plain_with_bounty(s, "cetus", head, with_hint=with_hint)
 
 
-def _fmt_vallis(s):
+def _fmt_vallis(s, with_hint=True):
     v = s.get("vallisCycle") or {}
     warm = v.get("isWarm")
     state = "🔥 温暖" if warm else "❄️ 寒冷"
     return _plain_with_bounty(s, "vallis", "奥布山谷（金星平原）：" + state
-                              + _cycle_left(v.get("expiry"), v.get("timeLeft")))
+                              + _cycle_left(v.get("expiry"), v.get("timeLeft")),
+                              with_hint=with_hint)
 
 
-def _fmt_cambion(s):
+def _fmt_cambion(s, with_hint=True):
     c = s.get("cambionCycle") or {}
     fass = c.get("isFass")
     state = "🔴 法斯(Fass)" if fass else "🔵 温德(Vome)"
     return _plain_with_bounty(s, "cambion", "魔胎之境（火卫二平原）：" + state
-                              + _cycle_left(c.get("expiry"), c.get("timeLeft")))
+                              + _cycle_left(c.get("expiry"), c.get("timeLeft")),
+                              with_hint=with_hint)
 
 
 _ZH_CACHE = {}
@@ -1691,12 +1713,12 @@ def _circuit_lines(s, indent="  "):
     return out
 
 
-def _fmt_duviri(s):
+def _fmt_duviri(s, with_hint=True):
     """双衍王境：区域周期 + 无尽回廊（回廊是王境内的常驻玩法，归这一块一起给）。"""
     d = s.get("duviriCycle") or {}
     head = ("🌀 双衍王境：" + (d.get("state") or "?") + _cycle_left(d.get("expiry"))
             if d else "🌀 双衍王境：（当前无）")
-    out = [_plain_with_bounty(s, "duviri", head)]
+    out = [_plain_with_bounty(s, "duviri", head, with_hint=with_hint)]
     # 「全部」这种一次十几栏的精简模式里回廊另有独立块，这里不重复贴一遍
     lines = _circuit_lines(s, "     ")
     if lines and not _COMPACT:
@@ -1706,18 +1728,23 @@ def _fmt_duviri(s):
     return "\n".join(out)
 
 
-def _fmt_zariman(s):
+def _fmt_zariman(s, with_hint=True):
     z = s.get("zarimanCycle") or {}
     if not z:
-        return _plain_with_bounty(s, "zariman", "🛰️ 扎里曼：（当前无）")
+        return _plain_with_bounty(s, "zariman", "🛰️ 扎里曼：（当前无）",
+                                  with_hint=with_hint)
     return _plain_with_bounty(s, "zariman", "🛰️ 扎里曼："
-                              + (z.get("state") or "?") + _cycle_left(z.get("expiry")))
+                              + (z.get("state") or "?") + _cycle_left(z.get("expiry")),
+                              with_hint=with_hint)
 
 
-def _fmt_cycles(s):
+def _fmt_cycles(s, with_hint=True):
     # 每处平原之间留空行：卡片里就是「一处平原一块」，时间 + 自己的赏金绑在一起
-    return "\n\n".join([_fmt_cetus(s), _fmt_vallis(s), _fmt_cambion(s),
-                        _fmt_duviri(s), _fmt_zariman(s)])
+    return "\n\n".join([_fmt_cetus(s, with_hint=with_hint),
+                        _fmt_vallis(s, with_hint=with_hint),
+                        _fmt_cambion(s, with_hint=with_hint),
+                        _fmt_duviri(s, with_hint=with_hint),
+                        _fmt_zariman(s, with_hint=with_hint)])
 
 
 def _fmt_alerts(s):
@@ -2000,11 +2027,15 @@ def is_railjack(f):
     return any(m in blob for m in RAILJACK_MARKERS)
 
 
-def _fmt_fissure_list(items, title, tokens=None):
+def _fmt_fissure_list(items, title, tokens=None, with_hint=True):
     """按遗物等级（古→前→中→后→安魂→全能）分组，组内按剩余时间升序。
 
     tokens：过滤条件（AND，每条都是条目字段的子串）；为空不过滤。
+    with_hint：是否追加「（单独发「X」看全部）」关键词提示。
     分栏（普通 / 钢铁 / 九重天）由调用方先切好，这里只管过滤、排序与排版。
+    说明：with_hint=False 用于「整句即指令」路径（裂缝/钢铁裂缝/九重天裂缝），
+          该族指令后面没有内容也不需要内容，按用户口径不追加关键词提示；
+          指令词+内容路径（如「监控 裂缝」）照常追加。
     """
     if tokens:
         items = [f for f in items if _fissure_matches(f, tokens)]
@@ -2047,7 +2078,10 @@ def _fmt_fissure_list(items, title, tokens=None):
         out.append(f"   剩余：{_fmt_left(f.get('expiry'))}")
     rest = len(live) - len(pick)
     if rest > 0:
-        out.append(f"   …… 还有 {rest} 条（单独发「{title.split()[-1]}」看全部）")
+        if with_hint:
+            out.append(f"   …… 还有 {rest} 条（单独发「{title.split()[-1]}」看全部）")
+        else:
+            out.append(f"   …… 还有 {rest} 条")
     if dead:
         # 过期最久的排最后（跟活条目「先到期先走」方向一致）；时间=超过结束多久。
         dead.sort(key=lambda f: _to_epoch(f.get("expiry")) or 0.0, reverse=True)
@@ -2061,19 +2095,20 @@ def _fmt_fissure_list(items, title, tokens=None):
     return "\n".join(out)
 
 
-def _fmt_fissures(s, tokens=None):
+def _fmt_fissures(s, tokens=None, with_hint=True):
     """普通裂缝：只列常规星球；九重天是独立一栏（_fmt_railjack），不混进来。"""
     items = [f for f in (s.get("fissures") or []) if not is_railjack(f)]
-    return _fmt_fissure_list(items, "🔥 裂缝", tokens)
+    return _fmt_fissure_list(items, "🔥 裂缝", tokens, with_hint=with_hint)
 
 
-def _fmt_steel(s, tokens=None):
+def _fmt_steel(s, tokens=None, with_hint=True):
     """钢铁裂缝：钢铁之路只在常规星球轮换；九重天没有单独的钢铁条目（见 _fmt_railjack）。"""
     sp = s.get("steelPath") or {}
-    return _fmt_fissure_list(sp.get("current") or [], "⚙️ 钢铁裂缝", tokens)
+    return _fmt_fissure_list(sp.get("current") or [], "⚙️ 钢铁裂缝", tokens,
+                             with_hint=with_hint)
 
 
-def _fmt_railjack(s, tokens=None):
+def _fmt_railjack(s, tokens=None, with_hint=True):
     """九重天裂缝（Empyrean 虚空风暴）：独立一栏，按遗物等级（古/前/中/后）分组。
 
     数据源里九重天只有一份、不分普通/钢铁（同一批在钢铁难度下也能打），
@@ -2083,7 +2118,7 @@ def _fmt_railjack(s, tokens=None):
     再有 VoidT7 之类新值也有未知档位兜底（各自成组、显示原始码、排最后）。
     """
     items = [f for f in (s.get("fissures") or []) if is_railjack(f)]
-    return _fmt_fissure_list(items, "🌌 九重天裂缝", tokens)
+    return _fmt_fissure_list(items, "🌌 九重天裂缝", tokens, with_hint=with_hint)
 
 
 def _fmt_sortie(s):
@@ -2599,11 +2634,15 @@ def _fmt_coda(s):
     return "\n".join([head] + _weapon_lines(items, _cap(10, 4)))
 
 
-def _fmt_bounty(s, tokens=None):
+def _fmt_bounty(s, tokens=None, with_hint=True):
     """赏金任务板：六个集团一次列全，每档带奖励摘要。
 
     带 tokens（集团名 / 地区名）时只留匹配的集团，并把该集团每档奖励全列出来
     （整栏时只给前几项，避免一条消息长到超出 QQ 上限）。
+    with_hint：是否追加关键词提示（「发「赏金 X」看全部」与「与平原同一份数据」说明）。
+    说明：with_hint=False 用于「整句即指令」路径（赏金），该族指令后面没有内容
+          也不需要内容，按用户口径不追加关键词提示；指令词+内容路径（如
+          「赏金 Ostron」「监控 赏金」）照常追加。
     """
     board = _bounty_all(s)
     only = [t.lower() for t in (tokens or []) if t]
@@ -2638,9 +2677,12 @@ def _fmt_bounty(s, tokens=None):
             if rw:
                 out.append(f"        奖励：{rw}")
         if len(jobs) > n_jobs:
-            out.append(f"      …… 还有 {len(jobs) - n_jobs} 个"
-                       f"（发「赏金 {b.get('name') or ''}」看全部）")
-    if not one and not only:
+            if with_hint:
+                out.append(f"      …… 还有 {len(jobs) - n_jobs} 个"
+                           f"（发「赏金 {b.get('name') or ''}」看全部）")
+            else:
+                out.append(f"      …… 还有 {len(jobs) - n_jobs} 个")
+    if not one and not only and with_hint:
         # 说明「赏金」和「平原」的关系：同一份赏金板的不同视图，免得用户以为两套数据
         out.append("（与「平原」各区域附带的任务板是同一份数据；"
                    "发「赏金 <集团名>」可看单个集团全部档位与奖励）")
@@ -3286,11 +3328,15 @@ def handle_plan():
             "到点只查一次全量）\n" + describe_plan())
 
 
-def _blocks_for(types, state, filters=None):
+def _blocks_for(types, state, filters=None, with_hint=True):
     """按类型列表拼回复块。「全部」这类一次性给十几个栏目时自动走精简模式，
     避免一条消息长到超出 QQ 单条上限（要看全的还是发单条指令）。
 
     filters：{栏目键: 过滤 token 列表}，仅对命中的栏目应用过滤（用于裂缝维度过滤）。
+    with_hint：是否给各栏目追加关键词提示（「发「X」看Y」类）。
+    说明：with_hint=False 用于「整句即指令」路径（世界/计划等整句查询），
+          该族指令后面没有内容也不需要内容，按用户口径不追加关键词提示；
+          指令词+内容路径（如「监控 赏金」「赏金 Ostron」）照常追加。
     """
     filters = filters or {}
     global _COMPACT
@@ -3301,7 +3347,10 @@ def _blocks_for(types, state, filters=None):
             if t not in TYPES:
                 continue
             toks = filters.get(t)
-            blocks.append(TYPES[t][1](state, toks) if toks else TYPES[t][1](state))
+            if toks:
+                blocks.append(TYPES[t][1](state, toks))
+            else:
+                blocks.append(_render_type(t, state, with_hint=with_hint))
         if _COMPACT:
             # 当前数据源确实没有的栏目（如 wf.wiki 没有信使/集团/建造）在「全部」里
             # 直接省掉，别用三行「不提供此项」占位；单条查询时仍然如实提示。
@@ -3311,6 +3360,26 @@ def _blocks_for(types, state, filters=None):
         _COMPACT = False
 
 
+# 接受 with_hint 参数的栏目渲染函数（整句即指令路径要剥掉关键词提示）
+_HINT_AWARE_TYPES = ("cycles", "cetus", "vallis", "cambion", "duviri",
+                     "zariman", "fissures", "steel", "railjack", "bounty")
+
+
+def _render_type(t, state, with_hint=True):
+    """作用：按栏目键渲染一个栏目块，整句即指令路径下剥掉关键词提示。
+
+    参数：t 栏目键；state 世界状态字典；with_hint 是否追加关键词提示。
+    返回：该栏目的多行文本。
+    副作用：无（纯渲染，不读配置、不写文件、不发网络请求）。
+    说明：只有 _HINT_AWARE_TYPES 里的栏目接受 with_hint 参数；其余栏目
+          本来就没有关键词提示，原样调用。
+    """
+    fn = TYPES[t][1]
+    if t in _HINT_AWARE_TYPES:
+        return fn(state, with_hint=with_hint)
+    return fn(state)
+
+
 def handle_query(cmd):
     """被动查询：读缓存秒回；缓存为空或明显陈旧时先同步补一次全量再渲染。
 
@@ -3318,6 +3387,13 @@ def handle_query(cmd):
     过期条目，照样按「都已结束」回给用户——旧逻辑只有缓存【完全没有数据】才补，
     有数据但全过期时照回不误。先同步补刷（受单飞锁与节拍约束，不会重复请求）
     再渲染，保证用户拿到的不会是全过期缓存。
+
+    参数：cmd 解析结果字典（action / types / filter）。
+    返回：多行回复文本。
+    副作用：可能触发一次同步补刷（受单飞锁与节拍约束）。
+    说明：cmd 带 filter（指令词+内容路径，如「赏金 Ostron」「监控 裂缝」）时
+          照常追加关键词提示；整句即指令（无 filter 的单栏目查询，如「平原」
+          「裂缝」「赏金」）按用户口径剥掉关键词提示，只返回数据。
     """
     if cmd.get("action") == "plan":
         return handle_plan()
@@ -3335,8 +3411,10 @@ def handle_query(cmd):
         return "⚠️ 暂时拿不到世界状态数据（接口超时或被限流），请稍后重试。"
     types = _ordered_types(cmd.get("types") or list(TYPES.keys()))
     flt = cmd.get("filter")
+    # 整句即指令（无 filter 的单栏目查询）剥掉关键词提示；带 filter 的照常追加
+    with_hint = bool(flt)
     filters = {types[0]: flt} if (flt and types) else {}
-    return "\n\n".join(_blocks_for(types, state, filters))
+    return "\n\n".join(_blocks_for(types, state, filters, with_hint=with_hint))
 
 
 def format_for(types):

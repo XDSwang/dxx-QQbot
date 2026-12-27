@@ -443,12 +443,13 @@ def _card_warn(msg):
 
 
 def maybe_image(text, force_image=False, force_text=False, title=None, colors=None,
-                foot=None, grid=False):
+                foot=None, grid=False, no_default_foot=False):
     """长文本 → 卡片图片；Pillow/字体缺失、渲染出错都原样返回文本，绝不打断回复。
 
     colors: {昵称: RGB}，只有 WM 行情卡片传，用来给卖家昵称按在线状态上色。
     foot: 自定义卡片页脚提示（遗物/掉落卡片用自己的指引，不套世界状态那套）。
     grid: True 走自适应多栏布局（帮助菜单等纯清单，左右铺开而非上下拉长）。
+    no_default_foot: True 时不追加世界状态默认页脚提示（整句即指令路径用）。
     渲染失败时写一条节流日志（5 分钟一次），说明缺 Pillow 还是缺中文字体，
     免得手机端「图片和红蓝灰昵称突然都没了」却查不到原因。
     """
@@ -471,7 +472,8 @@ def maybe_image(text, force_image=False, force_text=False, title=None, colors=No
                 + text)
     try:
         pngs = render_card.render(text, title=title or "星际战甲 · 世界状态",
-                                  colors=colors, foot=foot, grid=grid)
+                                  colors=colors, foot=foot, grid=grid,
+                                  no_default_foot=no_default_foot)
     except Exception as e:
         _card_warn(f"卡片渲染异常，改发纯文字: {e}")
         return (f"⚠️【图片渲染异常】{e}（render_card 已存在但出错，多为字体/权限）。\n"
@@ -509,12 +511,15 @@ def attach_monitor(text, ctx=None, covered=None):
 
 
 def finalize(text, ctx=None, force_image=False, force_text=False,
-             title=None, attach=True, covered=None, colors=None, foot=None, grid=False):
+             title=None, attach=True, covered=None, colors=None, foot=None,
+             grid=False, no_default_foot=False):
     """统一出口：先捎带监控内容，再按配置渲染成卡片（失败自动退回文字）。
 
     covered：本次查询已包含的栏目；监控内容若全被覆盖就不重复附带。
     foot：卡片页脚提示（遗物/掉落的卡片要自己的指引文案）。
     grid：True 走自适应多栏布局（帮助菜单用，左右铺开而非上下拉长）。
+    no_default_foot：True 时不追加世界状态默认页脚提示（整句即指令路径用，
+          该族指令后面没有内容也不需要内容，按用户口径不追加关键词提示）。
     """
     if not isinstance(text, str) or not text:
         return text
@@ -522,7 +527,7 @@ def finalize(text, ctx=None, force_image=False, force_text=False,
         text = attach_monitor(text, ctx, covered=covered)
     return maybe_image(text, force_image=force_image,
                        force_text=force_text, title=title, colors=colors, foot=foot,
-                       grid=grid)
+                       grid=grid, no_default_foot=no_default_foot)
 
 
 def _wm_reply(result, ctx, force_img, force_txt):
@@ -1230,9 +1235,13 @@ def handle_ws(text, ctx=None, force_image=False, force_text=False):
         txt = worldstate.handle_query(cmd)
         title = ("星际战甲 · 更新计划" if action == "plan"
                  else "星际战甲 · 世界状态")
+        # 整句即指令（无 filter 的单栏目查询，如「平原」「裂缝」「赏金」）剥掉
+        # 关键词提示；带 filter 的指令词+内容路径（如「赏金 Ostron」）照常追加
+        with_hint = bool(cmd.get("filter"))
         return finalize(txt, ctx, force_image=force_image,
                         force_text=force_text, title=title,
-                        covered=set(cmd.get("types") or ()))
+                        covered=set(cmd.get("types") or ()),
+                        no_default_foot=not with_hint)
     return finalize(worldstate.HELP_TEXT, ctx, force_image=force_image,
                     force_text=force_text, title="星际战甲 · 世界状态指令")
 
@@ -1251,14 +1260,45 @@ def handle_drop(text, ctx=None, force_image=False, force_text=False):
                     foot="「遗物 后纪B10」看某遗物奖励；「掉落 名称」反查出自哪些遗物。")
 
 
+def _is_weekly_whole_sentence(text):
+    """作用：判定一条每周指令是否「整句即指令」（整句等于一个头词，无板块组合）。
+
+    参数：text = 用户原始文本（可带 / 前缀）。
+    返回：True = 整句即指令（如「每周」「科研」「执刑官」）；False = 指令词+板块
+          组合（如「每周 科研」「每周/科研」）或无法解析。
+    副作用：无（纯字符串判定，不读配置、不写文件、不发网络请求）。
+    说明：整句即指令的回复按用户口径剥掉关键词提示；组合写法照常保留提示。
+    """
+    s = (text or "").strip().lstrip("/").strip()
+    if not s:
+        return False
+    low = "".join(s.split()).lower()
+    for head, action in weekly.HEADS:
+        if low == head:
+            return True
+    return False
+
+
 def handle_weekly(text, ctx=None, force_image=False, force_text=False):
-    """每周轮换的统一入口（数据源与缓存都在 weekly 模块里）。"""
+    """作用：每周轮换的统一入口（数据源与缓存都在 weekly 模块里）。
+
+    参数：text 用户原始文本；ctx 会话上下文；force_image / force_text 渲染开关。
+    返回：卡片或文本回复。
+    副作用：可能触发 weekly 缓存刷新（受单飞锁与节拍约束）。
+    说明：整句即指令（每周/科研/执刑官等，parse_command 走整句等值分支）按用户
+          口径剥掉关键词提示，只返回数据；指令词+板块组合（如「每周 科研」）
+          照常追加提示。
+    """
     cmd = weekly.parse_command(text)
-    return finalize(weekly.format_reply(cmd), ctx,
+    # 整句即指令 = 整句等于一个头词（无板块组合）；组合写法保留提示
+    whole_sentence = _is_weekly_whole_sentence(text)
+    with_hint = not whole_sentence
+    return finalize(weekly.format_reply(cmd, with_hint=with_hint), ctx,
                     force_image=force_image, force_text=force_text,
                     title="星际战甲 · 每周轮换",
-                    foot="每周：全部总览；科研 / 执刑官 / 沉沦之地 / 钢铁商店 / "
-                         "回廊预告 / 日历 看单项。")
+                    foot=("每周：全部总览；科研 / 执刑官 / 沉沦之地 / 钢铁商店 / "
+                          "回廊预告 / 日历 看单项。" if with_hint else None),
+                    no_default_foot=not with_hint)
 
 
 def _ctx_ids(ctx):

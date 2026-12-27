@@ -365,8 +365,15 @@ def has_cache():
         return False
 
 
-def short_hint():
-    """世界状态卡片用的一行科研提示：有缓存才给，没有就返回空串（不为这行发请求）。"""
+def short_hint(with_hint=True):
+    """作用：世界状态卡片用的一行科研提示：有缓存才给，没有就返回空串（不为这行发请求）。
+
+    参数：with_hint 是否追加「（发「科研」看偏差与变量）」关键词提示。
+    返回：单行文本或空串。
+    副作用：无（只读缓存，不发网络请求）。
+    说明：with_hint=False 用于「整句即指令」路径（魔胎之境），该族指令后面没有
+          内容也不需要内容，按用户口径不追加关键词提示。
+    """
     try:
         d = _read_cache()
     except Exception:
@@ -376,7 +383,8 @@ def short_hint():
         return ""
     parts = ["%s %d 关" % (g.get("type") or "科研", len(g.get("missions") or []))
              for g in groups]
-    return "    科研：" + " · ".join(parts) + "（发「科研」看偏差与变量）"
+    tail = "（发「科研」看偏差与变量）" if with_hint else ""
+    return "    科研：" + " · ".join(parts) + tail
 
 
 # ------------------------------- 渲染小工具 -------------------------------
@@ -461,7 +469,16 @@ def _stale_note(d):
 
 # ------------------------------- 各板块 -------------------------------
 
-def _fmt_research(data):
+def _fmt_research(data, with_hint=True):
+    """作用：渲染科研板块（深层科研 + 时光科研的关卡、偏差、变量）。
+
+    参数：data 每周数据字典；with_hint 是否追加「发「执刑官」「沉沦之地」看本周
+          其它轮换」关键词提示。
+    返回：多行文本。
+    副作用：无（纯渲染，不读配置、不写文件、不发网络请求）。
+    说明：with_hint=False 用于「整句即指令」路径（科研/深层科研/时光科研），
+          该族指令后面没有内容也不需要内容，按用户口径不追加关键词提示。
+    """
     groups = data.get("archimedea") or []
     if not groups:
         return "🧪 科研：（本周没有数据）"
@@ -478,7 +495,8 @@ def _fmt_research(data):
             for mod in (m.get("risks") or []):
                 out += _note_lines("变量", mod.get("name"), mod.get("desc"))
         out.append("")
-    out.append("发「执刑官」「沉沦之地」看本周其它轮换。")
+    if with_hint:
+        out.append("发「执刑官」「沉沦之地」看本周其它轮换。")
     return "\n".join(out).rstrip()
 
 
@@ -719,8 +737,16 @@ def _fmt_calendar(data):
     return "\n".join(out)
 
 
-def _fmt_all(data):
-    """本周总览：每块一两行，想看细节再发对应指令。"""
+def _fmt_all(data, with_hint=True):
+    """作用：本周总览——每块一两行。
+
+    参数：data 每周数据字典；with_hint 是否追加「细节：发「科研」「执刑官」等
+          指令名看单项」关键词提示。
+    返回：多行文本。
+    副作用：无（纯渲染，不读配置、不写文件、不发网络请求）。
+    说明：with_hint=False 用于「整句即指令」路径（每周/周报/weekly），该族指令
+          后面没有内容也不需要内容，按用户口径不追加关键词提示。
+    """
     out = ["📅 本周轮换总览"]
     for g in (data.get("archimedea") or []):
         ms = g.get("missions") or []
@@ -761,7 +787,8 @@ def _fmt_all(data):
         first = days[0].get("day") if days else "?"
         out.append("📅 1999 日历：%s · 第 %s 天起（%d 天排期）"
                    % (cal.get("season") or "?", first, len(days)))
-    out.append("细节：发「科研」「执刑官」等指令名看单项")
+    if with_hint:
+        out.append("细节：发「科研」「执刑官」等指令名看单项")
     return "\n".join(out)
 
 
@@ -822,8 +849,16 @@ def is_weekly_command(text):
     return parse_command(text) is not None
 
 
-def format_reply(cmd):
-    """把 parse_command 的结果渲染成回复文本。"""
+def format_reply(cmd, with_hint=True):
+    """作用：把 parse_command 的结果渲染成回复文本。
+
+    参数：cmd 解析结果字典（action）；with_hint 是否追加关键词提示。
+    返回：多行回复文本。
+    副作用：无（纯渲染，不读配置、不写文件、不发网络请求；load 只读缓存）。
+    说明：with_hint=False 用于「整句即指令」路径（每周/科研/执刑官等整句查询），
+          该族指令后面没有内容也不需要内容，按用户口径不追加关键词提示；
+          指令词+板块组合路径（如「每周 科研」）照常追加。
+    """
     if not cmd:
         return ("📅 每周轮换：科研 / 执刑官 / 沉沦之地 / 钢铁商店 / 回廊预告 / 日历\n"
                 "（也可以直接发「每周」看全部总览）")
@@ -835,7 +870,7 @@ def format_reply(cmd):
                 "本机还没缓存过时需要联网抓一次；稍后再发一次这条指令即可。"
                 % e)
     fn = _ACTIONS.get(action) or _fmt_all
-    return fn(d.get("data") or {}) + _stale_note(d)
+    return fn(d.get("data") or {}, with_hint=with_hint) + _stale_note(d)
 
 
 def main(argv=None):
