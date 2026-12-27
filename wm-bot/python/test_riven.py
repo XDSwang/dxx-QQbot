@@ -867,5 +867,65 @@ class TestBareCommandSilent(unittest.TestCase):
         self.assertIn("没读出紫卡词条", reply)
 
 
+class TestWeeklyCombo(unittest.TestCase):
+    """每周轮换指令支持「指令词+板块」组合写法（如「每周 科研」）。"""
+
+    def test_weekly_combo_research(self):
+        import weekly
+        r = weekly.parse_command("每周 科研")
+        self.assertEqual(r, {"action": "research"})
+
+    def test_weekly_combo_archon(self):
+        import weekly
+        r = weekly.parse_command("每周 执刑官")
+        self.assertEqual(r, {"action": "archon"})
+
+    def test_weekly_combo_descent(self):
+        import weekly
+        r = weekly.parse_command("每周 沉沦之地")
+        self.assertEqual(r, {"action": "descent"})
+
+    def test_weekly_combo_teshin(self):
+        import weekly
+        r = weekly.parse_command("每周 钢铁商店")
+        self.assertEqual(r, {"action": "teshin"})
+
+    def test_weekly_combo_circuit(self):
+        import weekly
+        r = weekly.parse_command("每周 回廊预告")
+        self.assertEqual(r, {"action": "circuit"})
+
+    def test_weekly_combo_calendar(self):
+        import weekly
+        r = weekly.parse_command("每周 日历")
+        self.assertEqual(r, {"action": "calendar"})
+
+    def test_weekly_combo_slash_separator(self):
+        import weekly
+        r = weekly.parse_command("每周/科研")
+        self.assertEqual(r, {"action": "research"})
+
+    def test_weekly_combo_weekly_report(self):
+        import weekly
+        r = weekly.parse_command("周报 科研")
+        self.assertEqual(r, {"action": "research"})
+
+    def test_weekly_bare_still_all(self):
+        import weekly
+        r = weekly.parse_command("每周")
+        self.assertEqual(r, {"action": "all"})
+
+    def test_weekly_board_bare_still_board(self):
+        import weekly
+        r = weekly.parse_command("科研")
+        self.assertEqual(r, {"action": "research"})
+
+    def test_weekly_combo_invalid_returns_none(self):
+        import weekly
+        self.assertIsNone(weekly.parse_command("每周 科研 执刑官"))
+        self.assertIsNone(weekly.parse_command("每周xxx"))
+        self.assertIsNone(weekly.parse_command("每周 123"))
+
+
 if __name__ == "__main__":
     unittest.main()

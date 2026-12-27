@@ -779,14 +779,42 @@ _ACTIONS = {
 # ------------------------------- 指令 -------------------------------
 
 def parse_command(text):
-    """解析每周轮换指令；整句必须只由指令词组成，多一个字都算闲聊（返回 None）。"""
+    """解析每周轮换指令。
+
+    支持两种写法：
+    ① 整句即指令：整句等于一个头词（如「每周」「科研」「执刑官」），返回对应 action；
+    ② 指令词+板块组合：总览指令词（每周/周报/weekly）打头，后面跟板块词（如「每周 科研」），
+       返回对应板块 action。组合写法要求指令词与板块词之间有空格或 / 分隔。
+
+    参数：text = 用户原始文本（可带 / 前缀）。
+    返回：{"action": action} 或 None（无法解析）。
+    副作用：无（纯字符串判定，不读配置、不写文件、不发网络请求）。
+    """
     s = (text or "").strip().lstrip("/").strip()
     if not s:
         return None
+    # 保留原始空格分隔，用于组合写法判定
+    low_spaced = s.lower()
     low = "".join(s.split()).lower()
+    # ① 整句即指令：整句等于一个头词
     for head, action in HEADS:
         if low == head:
             return {"action": action}
+    # ② 指令词+板块组合：总览指令词打头，后面跟板块词（要求有空格或 / 分隔）
+    # 总览指令词 = 返回 "all" 的头词（每周/周报/weekly）
+    for head, action in HEADS:
+        if action == "all":
+            # 检查是否以 head 开头，且后面紧跟空格或 /
+            if low_spaced.startswith(head) and len(low_spaced) > len(head):
+                rest = low_spaced[len(head):]
+                # 要求第一个字符是空格或 /（组合写法的分隔符）
+                if rest[0] in (' ', '/'):
+                    board = rest[1:].strip()
+                    if board:
+                        # 检查 board 是否匹配某个板块词（非 "all" 的头词）
+                        for board_head, board_action in HEADS:
+                            if board_action != "all" and board == board_head:
+                                return {"action": board_action}
     return None
 
 
