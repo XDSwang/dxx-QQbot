@@ -136,5 +136,49 @@ class TestHelpFlowGroups(unittest.TestCase):
             self.assertNotIn(qq_common.HELP_RED, colors.values())   # 红字已排除
 
 
+class TestBareCommandSilent(unittest.TestCase):
+    """裸指令（只发指令词、没带栏目）一律静默：世界状态 / 遗物 / 掉落。"""
+
+    def test_bare_monitor_commands_are_detected(self):
+        for s in ("监控", "monitor", "停止监控", "停止", "取消",
+                  "停止全部监控", "关闭监控", "关掉监控"):
+            with self.subTest(text=s):
+                self.assertTrue(qq_common._is_bare_monitor_command(s))
+
+    def test_normal_monitor_commands_not_bare(self):
+        for s in ("监控全部", "监控 警报", "停止监控 警报", "世界", "计划",
+                  "检测权限", "主推状态", "活动=开启"):
+            with self.subTest(text=s):
+                self.assertFalse(qq_common._is_bare_monitor_command(s))
+
+    def test_handler_bare_monitor_returns_none(self):
+        handler = qq_common.make_handler({"G1"}, allow_all=False, groups_file=None)
+        ctx = {"channel": "group", "group_id": "G1", "msg_idx": 1}
+        for s in ("监控", "monitor", "停止监控", "停止", "取消"):
+            with self.subTest(text=s):
+                self.assertIsNone(handler(s, ctx))
+
+    def test_handler_normal_monitor_still_replies(self):
+        handler = qq_common.make_handler({"G1"}, allow_all=False, groups_file=None)
+        ctx = {"channel": "group", "group_id": "G1", "msg_idx": 1}
+        for s in ("监控全部", "监控 警报", "世界", "帮助"):
+            with self.subTest(text=s):
+                self.assertIsNotNone(handler(s, ctx))
+
+    def test_handler_bare_drop_returns_none(self):
+        handler = qq_common.make_handler({"G1"}, allow_all=False, groups_file=None)
+        ctx = {"channel": "group", "group_id": "G1", "msg_idx": 1}
+        for s in ("遗物", "掉落"):
+            with self.subTest(text=s):
+                self.assertIsNone(handler(s, ctx))
+
+    def test_handler_normal_drop_still_replies(self):
+        handler = qq_common.make_handler({"G1"}, allow_all=False, groups_file=None)
+        ctx = {"channel": "group", "group_id": "G1", "msg_idx": 1}
+        for s in ("遗物 后纪B10", "掉落 布里斯提卡Prime蓝图"):
+            with self.subTest(text=s):
+                self.assertIsNotNone(handler(s, ctx))
+
+
 if __name__ == "__main__":
     unittest.main()

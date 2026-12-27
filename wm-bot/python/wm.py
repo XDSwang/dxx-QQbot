@@ -2400,7 +2400,8 @@ def parse_command(text):
 
     参数：text = 用户原始文本（可带 /报错 前缀）。
     返回：{"type": "riven|item|translate", "name": 查询名, "force": bool}；
-          紫卡带词条简写时另含 stat_groups / stat_label（name 只留武器名）；无法解析返回 None。
+          紫卡带词条简写时另含 stat_groups / stat_label（name 只留武器名）；
+          无法解析、或只发指令词没带查询名（裸指令）时返回 None。
     """
     t = (text or "").strip()
     force = False
@@ -2421,7 +2422,10 @@ def parse_command(text):
     elif head in ("wm", "物品", "item"):
         type_ = "item"
     else:  # 翻译 / translate / trans
-        # 翻译 <名称>：只做中↔英名称翻译
+        # 翻译 <名称>：只做中↔英名称翻译。裸「翻译」没带名称 = 裸指令，
+        # 与 riven / item 分支同一口径返回 None（入口静默），不送空名去翻译。
+        if not name:
+            return None
         return {"type": "translate", "name": name, "force": force}
     for p in ("紫卡", "riven", "card", "物品", "item"):
         name = re.sub(rf"^{p}\s*", "", name, flags=re.I).strip()

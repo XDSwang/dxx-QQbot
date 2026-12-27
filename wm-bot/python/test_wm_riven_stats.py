@@ -650,5 +650,39 @@ class TestRelatedQueryHints(unittest.TestCase):
         self.assertIn("相关查法", wm.reply_body(r))
 
 
+class TestBareCommandSilent(unittest.TestCase):
+    """裸指令（只发指令词、没带查询名）一律返回 None，由入口静默。"""
+
+    def test_wm_zk_translate_bare_returns_none(self):
+        for s in ("wm", "zk", "紫卡", "翻译", "translate", "trans",
+                  "物品", "item", "riven", "card", "/报错"):
+            with self.subTest(text=s):
+                self.assertIsNone(wm.parse_command(s))
+
+    def test_normal_commands_still_parse(self):
+        # 带查询名的正常指令不受裸指令规则影响
+        self.assertEqual(wm.parse_command("wm Boltor")["name"], "Boltor")
+        self.assertEqual(wm.parse_command("zk 凤殁")["name"], "凤殁")
+        self.assertEqual(wm.parse_command("翻译 玻利托")["name"], "玻利托")
+        self.assertEqual(wm.parse_command("zk凤殁")["name"], "凤殁")
+        self.assertEqual(wm.parse_command("wmBoltor")["name"], "Boltor")
+
+    def test_handler_bare_wm_returns_none(self):
+        # 入口层：裸 wm / zk / 紫卡 / 翻译 不再顶替帮助菜单，直接静默
+        handler = qq_common.make_handler({"G1"}, allow_all=False, groups_file=None)
+        ctx = {"channel": "group", "group_id": "G1", "msg_idx": 1}
+        for s in ("wm", "zk", "紫卡", "翻译"):
+            with self.subTest(text=s):
+                self.assertIsNone(handler(s, ctx))
+
+    def test_handler_help_still_replies(self):
+        # 帮助 / 自检 这类整句即指令的词照常回复，不被裸指令规则误伤
+        handler = qq_common.make_handler({"G1"}, allow_all=False, groups_file=None)
+        ctx = {"channel": "group", "group_id": "G1", "msg_idx": 1}
+        for s in ("帮助", "自检"):
+            with self.subTest(text=s):
+                self.assertIsNotNone(handler(s, ctx))
+
+
 if __name__ == "__main__":
     unittest.main()

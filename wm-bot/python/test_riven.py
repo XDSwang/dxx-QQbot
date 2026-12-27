@@ -843,5 +843,29 @@ class TestIntent(unittest.TestCase):
         self.assertFalse(official_flow._is_riven_analyze_command("你好", True))
 
 
+class TestBareCommandSilent(unittest.TestCase):
+    """裸指令（只发指令词、没带内容）一律静默：紫卡分析无图时返回空串。"""
+
+    def test_bare_command_without_image_returns_empty(self):
+        from qbot.flows import riven_flow
+        with mock.patch.object(riven_flow.riven_common,
+                               "riven_common_sync_attrs", return_value=None):
+            reply = riven_flow.riven_flow_analyze({"msg_idx": 1}, "紫卡分析")
+        self.assertEqual(reply, "")
+
+    def test_image_with_unreadable_text_still_prompts(self):
+        # 带图却读不出词条属于「发了但没识别出来」，仍要给出格式提示，不静默
+        from qbot.flows import riven_flow
+        with mock.patch.object(riven_flow.riven_common,
+                               "riven_common_sync_attrs", return_value=None):
+            with mock.patch.object(riven_flow, "_ocr_image_to_text", return_value=""):
+                with mock.patch.object(riven_flow.riven_actions,
+                                       "riven_actions_download_image",
+                                       return_value="/tmp/x.jpg"):
+                    reply = riven_flow.riven_flow_analyze(
+                        {"msg_idx": 1}, "紫卡分析", image_url="http://127.0.0.1:1/x.jpg")
+        self.assertIn("没读出紫卡词条", reply)
+
+
 if __name__ == "__main__":
     unittest.main()

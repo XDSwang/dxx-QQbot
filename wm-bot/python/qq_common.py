@@ -903,9 +903,9 @@ def make_handler(allowed_groups=None, allow_all=False, groups_file=None,
             return chat_fallback(text, ctx) if chat_fallback else None
         cmd = wm.parse_command(q)
         if not cmd:
-            return finalize(wm.format_reply({"served": "help"}), ctx,
-                            force_image=force_img, force_text=force_txt,
-                            title="星际战甲 · 市场行情", colors=help_colors())
+            # 只发指令词、没带查询名（裸指令）：静默，不回复。
+            # 菜单由「帮助 / ? / 菜单」等全局帮助词负责，这里不再顶替。
+            return None
         if cmd.get("type") == "translate":
             # 翻译 <名称>：只做中↔英名称翻译，不直接查价、也不提供 wiki 正文
             return finalize(
@@ -970,8 +970,49 @@ def make_monitor_aware_handler(base_handler):
     return handler
 
 
+def _is_bare_monitor_command(text):
+    """作用：判定一条世界状态指令是否「只发指令词、没带栏目」的裸指令。
+
+    参数：text = 已剥掉 @ 与 dxx 前缀的世界状态指令文本。
+    返回：True = 裸指令（只发「监控 / monitor / 停止监控 / 停止 / 取消」等指令词，
+          后面没有任何栏目或条件）；False = 带了栏目、条件，或整句即指令的词
+          （世界 / 计划 / 检测权限 / 主推状态 / 开关）。
+    副作用：无（纯字符串判定，不读配置、不写文件、不发网络请求）。
+    说明：裸指令一律静默，不再顶替帮助 / 监控状态 / 用法提示；「监控全部」这类
+          带明确范围的写法不算裸指令，照常执行。「停止全部监控」按用户原话属于
+          裸指令（指令词后无内容），同样静默；要停本群所有人的监控请发带栏目的
+          「停止监控 全部」或「停止监控 警报」。
+    """
+    t = (text or "").strip().lstrip("/").strip().lower()
+    if not t:
+        return False
+    # 整句即指令的词（世界 / 计划 / 检测权限 / 开关 / 主推状态）不算裸指令
+    if t in worldstate.HELP_WORDS or t in worldstate.PLAN_WORDS or t in worldstate.PERM_WORDS:
+        return False
+    if worldstate.is_switch_command(t):
+        return False
+    # 剥掉指令词后还剩内容（栏目 / 条件）= 不是裸指令；
+    # 「全部 / 所有 / 全」这类范围词不算内容，仍按裸指令静默。
+    # 只剥「停止 / 取消」系列的范围词：「监控全部」的「全部」是监控范围，
+    # 属于带明确内容的正常指令，不能当裸指令静默。
+    for w in ("停止全部监控", "停止监控", "取消监控", "结束监控", "关闭监控",
+              "关掉监控", "停掉监控", "关闭订阅", "unmonitor", "stop",
+              "监控", "monitor", "停止", "取消"):
+        if t.startswith(w):
+            rest = t[len(w):].strip(" /:：,，")
+            if w.startswith("停止") or w.startswith("取消") or w in ("unmonitor", "stop"):
+                for scope in worldstate.STOP_ALL_WORDS:
+                    rest = rest.replace(scope, " ")
+            return not rest.strip(" /:：,，")
+    return False
+
+
 def handle_ws(text, ctx=None, force_image=False, force_text=False):
-    """世界状态指令的统一入口：查询 / 监控 / 开关 / 停止监控 / 帮助。"""
+    """世界状态指令的统一入口：查询 / 监控 / 开关 / 停止监控 / 帮助。
+
+    裸指令（只发「监控」「停止监控」没带栏目）返回 None，由入口按静默处理；
+    「世界 / 计划 / 检测权限」这类整句即指令的词照常回复，不受影响。
+    """
     cmd = worldstate.parse_ws_command(text)
     action = cmd.get("action")
     # 「群」参数：本次回复不 @ 发起人，交给 reply_at_tag 读取 ctx.no_at
@@ -1028,10 +1069,18 @@ def handle_ws(text, ctx=None, force_image=False, force_text=False):
                         force_image=force_image, force_text=force_text,
                         attach=False, title="星际战甲 · 主推开关")
     if action == "help":
+        # 裸「监控」/「停止监控」落到这里（解析不出栏目）：裸指令一律静默，
+        # 不再顶替世界状态帮助；整句即指令的「世界 / 计划 / 检测权限」不受影响。
+        if _is_bare_monitor_command(text):
+            return None
         return finalize(worldstate.HELP_TEXT + "\n\n" + wm.format_reply({"served": "help"}),
                         ctx, force_image=force_image, force_text=force_text,
                         title="星际战甲 · 世界状态指令", colors=help_colors())
     if action in ("stop", "stop_hint"):
+        # 裸「停止监控 / 停止 / 取消 / 停止全部监控」= 裸指令：静默，不回复。
+        # 带栏目的「停止监控 警报」照常执行。
+        if _is_bare_monitor_command(text):
+            return None
         ch, tid = _ctx_ids(ctx)
         if ch is None:
             return finalize("（无法识别会话，停止监控失败）", ctx,
@@ -1082,6 +1131,9 @@ def handle_ws(text, ctx=None, force_image=False, force_text=False):
         return finalize(msg, ctx, force_image=force_image, force_text=force_text,
                         attach=False, title="星际战甲 · 世界状态监控")
     if action == "monitor_status":
+        # 裸「监控」= 裸指令：静默，不再顶替监控状态查看（要状态请发「监控状态」）。
+        if _is_bare_monitor_command(text):
+            return None
         ch, tid = _ctx_ids(ctx)
         if ch is None:
             return finalize("（无法识别会话，无法查看监控；群聊需在白名单内）", ctx,
@@ -1162,7 +1214,10 @@ def handle_ws(text, ctx=None, force_image=False, force_text=False):
         return finalize(msg, ctx, force_image=force_image, force_text=force_text,
                         title="星际战甲 · 世界状态监控")
     if action == "monitor_hint":
-        # 裸「监控」或「监控 不认识的词」：不静默全开，提示正确用法（防误开全量监控）
+        # 裸「监控」= 裸指令：静默，不回复（要状态请发「监控状态」）。
+        if _is_bare_monitor_command(text):
+            return None
+        # 「监控 不认识的词」：不静默全开，提示正确用法（防误开全量监控）
         return finalize(
             "⚠️ 「监控」需要明确指定内容，已停止，未开启任何监控。\n"
             "· 监控全部栏目：发完整的「监控全部」\n"
@@ -1183,8 +1238,13 @@ def handle_ws(text, ctx=None, force_image=False, force_text=False):
 
 
 def handle_drop(text, ctx=None, force_image=False, force_text=False):
-    """遗物 / 掉落查询的统一入口（数据源与缓存都在 drops 模块里）。"""
+    """遗物 / 掉落查询的统一入口（数据源与缓存都在 drops 模块里）。
+
+    裸指令（只发「遗物」「掉落」没带查询名）返回 None，由入口按静默处理。
+    """
     cmd = drops.parse_command(text)
+    if not cmd or not (cmd.get("q") or "").strip():
+        return None
     return finalize(drops.format_reply(cmd), ctx,
                     force_image=force_image, force_text=force_text,
                     title="星际战甲 · 遗物 / 掉落",
